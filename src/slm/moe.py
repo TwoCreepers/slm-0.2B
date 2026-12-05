@@ -3,6 +3,7 @@
 专家权重 3D 连续存储（triton 直接传指针）；前向用 triton fused kernel（分组 gate/up/down）。
 内部全 fp32（精度），输出回原 dtype；负载均衡 forward 累加 _acc_counts。
 """
+
 from __future__ import annotations
 
 import torch
@@ -17,6 +18,9 @@ def sqrtsoftplus(x: torch.Tensor) -> torch.Tensor:
 
 
 class MoE(nn.Module):
+    e_bias: torch.Tensor
+    _acc_counts: torch.Tensor | None
+
     def __init__(self, cfg):
         super().__init__()
         d = cfg.d_model
@@ -42,7 +46,7 @@ class MoE(nn.Module):
         nn.init.normal_(self.w_down, std=std)
 
     @torch.compiler.disable
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:  # pyright: ignore[reportIncompatibleMethodOverride]
         B, L, d = x.shape
         N = B * L
         flat = x.view(N, d).float()  # 内部 fp32
@@ -61,8 +65,18 @@ class MoE(nn.Module):
 
         out = torch.zeros(N, d, device=x.device, dtype=torch.float32)
         E = self.n_experts
-        moe_fused(flat, self.w_gate.view(E, d, self.m_exp), self.w_up.view(E, d, self.m_exp),
-                  self.w_down.view(E, self.m_exp, d), out, offsets, sorted_tok, sorted_w, d, self.m_exp)
+        moe_fused(
+            flat,
+            self.w_gate.view(E, d, self.m_exp),
+            self.w_up.view(E, d, self.m_exp),
+            self.w_down.view(E, self.m_exp, d),
+            out,
+            offsets,
+            sorted_tok,
+            sorted_w,
+            d,
+            self.m_exp,
+        )
 
         sh = F.silu(self.shared_gate(flat)) * self.shared_up(flat)
         out = out + self.shared_down(sh)

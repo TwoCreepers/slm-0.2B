@@ -13,6 +13,7 @@ loss-mask 规则（标准 SFT，只在 assistant 上算 loss）：
 最后不足一块 token 填 PAD、mask 填 0。
 输出 train.bin（uint16 [N, max_len]）+ loss_mask.bin（uint8 [N, max_len]）+ meta.json。
 """
+
 from __future__ import annotations
 
 import argparse
@@ -59,7 +60,7 @@ def encode_turn(role: str, text: str) -> tuple[np.ndarray, np.ndarray]:
     tokens[-1] = EOS
     if role == "assistant":
         mask[1:-1] = 1  # text 字节算 loss
-        mask[-1] = 1    # 结尾 EOS 算 loss（学会停止）
+        mask[-1] = 1  # 结尾 EOS 算 loss（学会停止）
     return tokens, mask
 
 
@@ -69,10 +70,7 @@ def preprocess(input_dir, output_dir, max_len: int = 8192) -> dict:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    files = sorted(
-        p for p in input_dir.iterdir()
-        if p.suffix == ".jsonl" or p.name.endswith(".jsonl.xz")
-    )
+    files = sorted(p for p in input_dir.iterdir() if p.suffix == ".jsonl" or p.name.endswith(".jsonl.xz"))
     if not files:
         raise FileNotFoundError(f"{input_dir} 下没有 .jsonl / .jsonl.xz")
 
@@ -85,6 +83,7 @@ def preprocess(input_dir, output_dir, max_len: int = 8192) -> dict:
     pos = 0
 
     with open(out_tok, "wb") as ft, open(out_msk, "wb") as fm:
+
         def emit_full():
             nonlocal pos, n_blocks
             ft.write(tok_block.tobytes())
@@ -103,8 +102,8 @@ def preprocess(input_dir, output_dir, max_len: int = 8192) -> dict:
                     c = 0
                     while c < toks.size:
                         take = min(max_len - pos, toks.size - c)
-                        tok_block[pos:pos + take] = toks[c:c + take]
-                        msk_block[pos:pos + take] = msk[c:c + take]
+                        tok_block[pos : pos + take] = toks[c : c + take]
+                        msk_block[pos : pos + take] = msk[c : c + take]
                         pos += take
                         c += take
                         if pos == max_len:
@@ -122,8 +121,11 @@ def preprocess(input_dir, output_dir, max_len: int = 8192) -> dict:
         "max_len": max_len,
         "patch_size": PATCH_SIZE,
         "vocab_size": VOCAB_SIZE,
-        "bos": BOS, "eos": EOS, "pad": PAD,
-        "tok_dtype": "uint16", "mask_dtype": "uint8",
+        "bos": BOS,
+        "eos": EOS,
+        "pad": PAD,
+        "tok_dtype": "uint16",
+        "mask_dtype": "uint8",
         "loss_mask_rule": "assistant text bytes + assistant EOS = 1; user/BOS/PAD = 0",
         "n_dialogs": n_dialogs,
         "n_turns": n_turns,
@@ -135,9 +137,7 @@ def preprocess(input_dir, output_dir, max_len: int = 8192) -> dict:
         "mask_bytes": n_blocks * max_len,
         "files": [p.name for p in files],
     }
-    (output_dir / "meta.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    (output_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     return meta
 
 

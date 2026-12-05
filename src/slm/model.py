@@ -1,7 +1,7 @@
 """SLM 组装：字节嵌入 + 前端编码器（滑窗+下采样） + Loop 主层 + 后端解码器（上采样+滑窗） + 分类头。"""
+
 from __future__ import annotations
 
-import torch
 import torch.nn as nn
 import torch.nn.functional as F
 

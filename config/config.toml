@@ -1,0 +1,58 @@
+# SLM 配置（TOML）。字段与 src/slm/config.py 的 SLMConfig 一一对应。
+# 以默认值为模板生成：布尔写 true/false，数组写 [1, 2, 3]；未知字段会报错。
+
+# ---------------- 词表 / 数据 ----------------
+vocab_size = 259  # 256 字节 + BOS/EOS/PAD，共 259
+max_len = 8192  # byte 长度，需为 16 的倍数（patch 对齐）
+
+# ---------------- 维度 ----------------
+d_model = 640  # 隐藏维度
+rope_dim = 64  # 只旋转前 rope_dim 维（其余直通）
+rope_base = 10000.0  # 前端/后端 RoPE base（byte 分辨率）
+rope_base_main = 10000.0  # 主层 RoPE base（patch 分辨率），建议 /16 起步扫
+
+# ---------------- 滑窗 ----------------
+swa_window = 8  # 因果滑窗：self + 前 swa_window-1 个 token，可跨 patch
+
+# ---------------- 下/上采样 ----------------
+down_factor = 4  # 每次下采样倍数
+n_down = 2  # 下采样次数，patch = down_factor ** n_down 个 byte
+
+# ---------------- 主层 Loop ----------------
+n_heads = 4  # 主层注意力头数
+n_kv_heads = 2  # KV 头数，q:k = n_heads:n_kv_heads（GQA）
+max_loop = 16  # 最大循环步数
+min_loop = 1  # 最小循环步数（推理早退下限）
+mhc_n = 2  # mHC 并行残差流数
+attn_loop_group_boundaries = [2, 5, 10, 16]  # 注意力投影循环分组边界（左闭右开）
+mhc_loop_group_boundaries = [2, 5, 10, 16]  # mHC 映射循环分组边界（左闭右开）
+
+# ---------------- MoE ----------------
+n_experts = 128  # 专家数
+n_shared = 1  # 共享专家数
+m_exp = 768  # 专家中间维（0.2B 目标）
+moe_topk = 8  # 每 token 激活的专家数
+moe_gate = "sqrtsoftplus"  # 门控函数名
+
+# ---------------- 输出 ----------------
+tie_embedding = true  # 输出头与 embedding 共享权重
+
+# ---------------- 训练 ----------------
+data_dir = "data"  # tokenized 数据目录
+batch_size = 4  # 每步样本数
+grad_accum_steps = 1  # 梯度累积步数
+seed = 42  # 随机种子
+max_grad_norm = 1.0  # 梯度裁剪阈值
+use_checkpoint = true  # Loop 每步激活重算（省显存）
+exit_lambda = 0.001  # 早退正则权重
+log_every = 50  # TensorBoard 刷日志步数
+lr = 0.0003  # 峰值学习率
+weight_decay = 0.1  # 权重衰减
+warmup_steps = 1000  # warmup 步数
+max_steps = 100000  # 总训练步数
+min_lr = 0.0  # 余弦退火终点学习率
+amp_dtype = "bfloat16"  # 混合精度类型（bf16，无需 grad scaler）
+ckpt_dir = "checkpoints"  # 检查点目录
+keep_last_k = 3  # 滚动检查点：只保留最近 k 个
+save_every = 1000  # 每多少步保存一次检查点（<=0 表示只在结束/中断时保存）
+save_config_copy = true  # ckpt 同目录存 config 副本

@@ -5,6 +5,7 @@
   - a_h：按头可学习标量；N_t：掩码后有效 key 数（均值化）。
 四种变体只改 q/k 生成方式与 mask：滑窗（因果 window）/下采样（4→1）/上采样（1→4）/主层（稠密因果，分组解耦投影）。
 """
+
 from __future__ import annotations
 
 import torch
@@ -43,7 +44,7 @@ class QKVNormParams(nn.Module):
     def __init__(self, n_heads: int, head_dim: int):
         super().__init__()
         self.a_h = nn.Parameter(torch.ones(n_heads))
-        self.s_h = nn.Parameter(torch.full((n_heads,), head_dim ** -0.5))
+        self.s_h = nn.Parameter(torch.full((n_heads,), head_dim**-0.5))
 
     def norm_q(self, q):
         return rms_norm_no_gain(q) * self.s_h.view(1, -1, 1, 1)

@@ -1,4 +1,5 @@
 """Loop Transformer：单 block 循环 + mHC + step embedding + 自适应退出（可 checkpoint 重算激活）。"""
+
 from __future__ import annotations
 
 import torch

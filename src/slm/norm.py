@@ -3,6 +3,7 @@
 - RMSNorm = torch.nn.RMSNorm（elementwise_affine=True 时带可学习 gain）。
 - rms_norm_no_gain = torch.nn.functional.rms_norm(weight=None)，用于 q/k 二次归一化。
 """
+
 from __future__ import annotations
 
 import torch

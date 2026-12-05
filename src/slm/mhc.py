@@ -6,6 +6,7 @@ n 条并行残差流 + 三个可学习映射（按循环分组解耦）：
   - H_res  ：n 流间横向混合，投影到双随机流形（Sinkhorn），保恒等路径。
 递推：x_{t+1} = H_res·x_t + H_post·F(H_pre·x_t)。
 """
+
 from __future__ import annotations
 
 import torch
