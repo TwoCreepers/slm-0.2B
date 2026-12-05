@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import argparse
 import math
-import os
 import random
 import signal
-import sys
 from pathlib import Path
 from types import FrameType, TracebackType
 from typing import Any
