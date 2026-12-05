@@ -1,0 +1,68 @@
+[project]
+name = "slm"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "TwoCreepers", email = "z15296529345@outlook.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "einops>=0.8.2",
+    "numpy>=2.5.5",
+    "tensorboard>=2.22.0",
+    "torch>=2.15.0",
+    "triton-windows>=3.9.0.post30",
+]
+
+[project.scripts]
+slm = "slm:main"
+
+[build-system]
+requires = ["uv_build>=0.13.12,<0.14.0"]
+build-backend = "uv_build"
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+fishetbl = { workspace = true }
+
+[[tool.uv.index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.414",
+    "ruff>=0.17.2",
+]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+    "E4",  # pycodestyle：导入相关的语法错误
+    "E7",  # pycodestyle：语法错误（如多余的括号）
+    "E9",  # pycodestyle：运行时相关错误
+    "F",   # pyflakes：未使用导入、未定义名等
+    "I",   # isort：导入排序与分组
+    "UP",  # pyupgrade：按目标 Python 版本升级旧写法
+]
+
+[tool.ruff.lint.per-file-ignores]
+# __init__.py 里的导入就是包对外的再导出，不属于未使用。
+"**/__init__.py" = ["F401"]
+
+[tool.pyright]
+include = ["packages", "ml"]
+exclude = ["**/__pycache__", "**/.venv"]
+pythonVersion = "3.13"
+typeCheckingMode = "standard"
+venvPath = "."
+venv = ".venv"

@@ -1,0 +1,21 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+
+# 模型
+*.pt
+*.pth
+
+# 语料
+MiniYuanYuan/
+
+# 预处理产物
+data/
