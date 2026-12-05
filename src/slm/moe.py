@@ -1,4 +1,8 @@
-"""MoE：128 专家 + 1 共享专家，sqrtsoftplus 门控 + DeepSeek 偏置负载均衡（无 aux loss）。"""
+"""MoE：128 专家 + 1 共享专家，sqrtsoftplus 门控 + DeepSeek 偏置负载均衡（无 aux loss）。
+
+专家权重用 ParameterList 存（每专家独立 2D 矩阵），便于 Muon 逐专家正交化；
+前向分组实现（每专家只加载一次权重，index_add 累加），共享专家输出直接累加。
+"""
 from __future__ import annotations
 
 import torch
@@ -21,10 +25,10 @@ class MoE(nn.Module):
         self.gate = nn.Linear(d, cfg.n_experts, bias=False)
         # 负载均衡 bias（auxiliary-loss-free，训练时按负载动态调，不进梯度）
         self.register_buffer("e_bias", torch.zeros(cfg.n_experts))
-        # 专家：SwiGLU（gate/up/down 三矩阵）
-        self.w_gate = nn.Parameter(torch.empty(cfg.n_experts, d, self.m_exp))
-        self.w_up = nn.Parameter(torch.empty(cfg.n_experts, d, self.m_exp))
-        self.w_down = nn.Parameter(torch.empty(cfg.n_experts, self.m_exp, d))
+        # 专家：SwiGLU（每专家独立 2D 参数，便于 Muon）
+        self.w_gate = nn.ParameterList([nn.Parameter(torch.empty(d, self.m_exp)) for _ in range(cfg.n_experts)])
+        self.w_up = nn.ParameterList([nn.Parameter(torch.empty(d, self.m_exp)) for _ in range(cfg.n_experts)])
+        self.w_down = nn.ParameterList([nn.Parameter(torch.empty(self.m_exp, d)) for _ in range(cfg.n_experts)])
         # 共享专家（始终激活，输出直接累加）
         self.shared_gate = nn.Linear(d, self.m_exp, bias=False)
         self.shared_up = nn.Linear(d, self.m_exp, bias=False)
@@ -33,11 +37,11 @@ class MoE(nn.Module):
 
     def _init(self):
         std = 0.02
-        nn.init.normal_(self.w_gate, std=std)
-        nn.init.normal_(self.w_up, std=std)
-        nn.init.normal_(self.w_down, std=std)
+        for lst in (self.w_gate, self.w_up, self.w_down):
+            for p in lst:
+                nn.init.normal_(p, std=std)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, return_counts: bool = False):
         B, L, d = x.shape
         N = B * L
         flat = x.view(N, d)
@@ -45,20 +49,26 @@ class MoE(nn.Module):
         topk_scores, topk_idx = torch.topk(scores, self.topk, dim=-1)  # (N, K)
         topk_scores = topk_scores / topk_scores.sum(-1, keepdim=True)
 
+        exp_ids = topk_idx.reshape(-1)  # (N*K,)
+        tok_ids = torch.arange(N, device=x.device).repeat_interleave(self.topk)
+        w = topk_scores.reshape(-1)  # (N*K,)
+
         out = torch.zeros_like(flat)
-        for k in range(self.topk):
-            eid = topk_idx[:, k]  # (N,)
-            wg = self.w_gate[eid]  # (N, d, m_exp)
-            wu = self.w_up[eid]
-            wd = self.w_down[eid]
-            x1 = torch.bmm(flat.unsqueeze(1), wg).squeeze(1)  # (N, m_exp)
-            x2 = torch.bmm(flat.unsqueeze(1), wu).squeeze(1)
-            h = F.silu(x1) * x2
-            o = torch.bmm(h.unsqueeze(1), wd).squeeze(1)  # (N, d)
-            out = out + o * topk_scores[:, k].unsqueeze(-1)
+        for e in exp_ids.unique().tolist():
+            sel = exp_ids == e
+            sel_tok = tok_ids[sel]
+            sel_w = w[sel]
+            xe = flat[sel_tok]  # (n_e, d)
+            h = F.silu(xe @ self.w_gate[e]) * (xe @ self.w_up[e])  # (n_e, m_exp)
+            o = h @ self.w_down[e]  # (n_e, d)
+            out.index_add_(0, sel_tok, o * sel_w.unsqueeze(-1))
 
         sh = F.silu(self.shared_gate(flat)) * self.shared_up(flat)
         out = out + self.shared_down(sh)
+
+        if return_counts:
+            counts = torch.bincount(exp_ids, minlength=self.n_experts)
+            return out.view(B, L, d), counts
         return out.view(B, L, d)
 
     def update_bias(self, expert_counts: torch.Tensor, lr: float = 1e-3) -> None:
