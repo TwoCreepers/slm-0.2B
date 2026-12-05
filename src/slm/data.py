@@ -223,16 +223,23 @@ class SampleBatcher:
         order = self.rng.permutation(n)
         batch: list[int] = []
         used = 0
+        max_len = 0
         for start in range(0, n, 4096):
             part = order[start : start + 4096]
             part = part[np.argsort(self.lengths[part], kind="stable")]  # 长度接近的样本放一起，减少 padding
             for i in part:
                 length = int(self.lengths[int(i)])
-                if batch and (len(batch) >= self.batch_size or (self.max_tokens and used + length > self.max_tokens)):
+                # 预算按 collate 后的 B*L 控制（短样本会被 pad 到批内最长样本），
+                # 否则「1 条长样本 + 大量短样本」的总长不超预算，padding 却会放大几十倍。
+                new_max = length if length > max_len else max_len
+                projected = (len(batch) + 1) * new_max
+                if batch and (len(batch) >= self.batch_size or (self.max_tokens and projected > self.max_tokens)):
                     yield batch
-                    batch, used = [], 0
+                    batch, used, max_len = [], 0, 0
+                    new_max = length
                 batch.append(int(i))
                 used += length
+                max_len = new_max
         if batch:
             yield batch
 
