@@ -118,14 +118,10 @@ def save_checkpoint(model, muon, adamw, step, cfg, ckpt_dir, keep_last_k):
     tmp_path = ckpt_path.with_name(ckpt_path.name + ".tmp")
     torch.save(payload, tmp_path)
     tmp_path.replace(ckpt_path)
-    if cfg.save_config_copy:
-        (ckpt_dir / f"config_{step:07d}.toml").write_text(cfg.to_toml(), encoding="utf-8")
     ckpts = sorted(ckpt_dir.glob("ckpt_*.pt"))
     for old in ckpts[:-keep_last_k]:
         tag = old.stem.split("_")[1]
         old.unlink(missing_ok=True)
-        (ckpt_dir / f"config_{tag}.toml").unlink(missing_ok=True)
-        (ckpt_dir / f"config_{tag}.json").unlink(missing_ok=True)
 
 
 class _InterruptGuard:
@@ -223,6 +219,14 @@ def main():
         model.loop.compile_block()
 
     writer = SummaryWriter(log_dir=str(Path(cfg.ckpt_dir) / "tb"))
+    # 配置副本只在训练开始时写一份（不随 checkpoint 滚动，也不覆盖）：续炼时保留最初那份，
+    # ckpt 内部已内嵌 config dict，磁盘上这份只是给人看/做 diff。
+    if cfg.save_config_copy:
+        cfg_root = Path(cfg.ckpt_dir)
+        cfg_root.mkdir(parents=True, exist_ok=True)
+        cfg_copy = cfg_root / "config.toml"
+        if not cfg_copy.exists():
+            cfg_copy.write_text(cfg.to_toml(), encoding="utf-8")
     interrupt = _InterruptGuard()
     last_step = start_step - 1
     saved_step: int | None = None
