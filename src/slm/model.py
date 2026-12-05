@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from .attention import DownsampleAttention, SlidingWindowAttention, UpsampleAttention
 from .loop import LoopBlock
+from .norm import RMSNorm
 from .rope import RoPE
 
 
@@ -17,16 +18,23 @@ class SLM(nn.Module):
         self.cfg = cfg
         d = cfg.d_model
         self.embed = nn.Embedding(cfg.vocab_size, d)
+        # 默认 N(0,1) 的 embedding 直接当输出头（tie_embedding）时，640 维内积会把
+        # logits 尺度推到几十（初始 CE 600+）。GPT-2 风格的小初始化让 logits ~O(1)。
+        nn.init.normal_(self.embed.weight, mean=0.0, std=0.02)
         self.rope_byte = RoPE(cfg.rope_dim, cfg.rope_base, cfg.max_len)
         self.front_swa = SlidingWindowAttention(cfg)
         self.back_swa = SlidingWindowAttention(cfg)
         self.downs = nn.ModuleList([DownsampleAttention(cfg) for _ in range(cfg.n_down)])
         self.ups = nn.ModuleList([UpsampleAttention(cfg) for _ in range(cfg.n_down)])
         self.loop = LoopBlock(cfg)
+        # 输出头前归一化：byte_ctx 与上采样输出相加后带 DC 偏移，不归一化会让 logits
+        # 尺度到几百（CE 初始 600+），这里统一压回单位 RMS。
+        self.final_norm = RMSNorm(d)
         if cfg.tie_embedding:
             self.head = None  # 复用 embed.weight
         else:
             self.head = nn.Linear(d, cfg.vocab_size, bias=False)
+            nn.init.normal_(self.head.weight, mean=0.0, std=0.02)
 
     def encode_with_ctx(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """token ids -> (patch 流 (B, Lp, n, d), byte 级上下文 (B, L, d))。
@@ -61,6 +69,7 @@ class SLM(nn.Module):
         if byte_ctx is not None:
             x = x + byte_ctx
         x = x + self.back_swa(x, self.rope_byte)  # 后端因果滑窗（残差）
+        x = self.final_norm(x)
         return F.linear(x, self.embed.weight) if self.head is None else self.head(x)
 
     def forward(self, tokens, return_exits=False, loop_steps=None):
