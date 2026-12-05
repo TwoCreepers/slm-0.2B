@@ -12,7 +12,7 @@ dependencies = [
     "numpy>=2.5.5",
     "tensorboard>=2.22.0",
     "torch>=2.15.0",
-    "triton-windows>=3.9.0.post30",
+    "triton-windows>=3.9.0.post30; sys_platform == 'win32'",
 ]
 
 [project.scripts]
