@@ -302,10 +302,10 @@ def main():
                         loss = loss_ce if loss_exit is None else loss_ce + cfg.exit_lambda * loss_exit
 
                     (loss / accum).backward()
-                    loss_sum += loss.detach()
-                    ce_sum += loss_ce.detach()
+                    loss_sum += loss.float().detach()
+                    ce_sum += loss_ce.float().detach()
                     if loss_exit is not None:
-                        exit_sum = loss_exit.detach() if exit_sum is None else exit_sum + loss_exit.detach()
+                        exit_sum = loss_exit.float().detach() if exit_sum is None else exit_sum + loss_exit.float().detach()
 
                 torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
                 muon.step()
