@@ -53,7 +53,7 @@ def build_optimizers(model, cfg):
         else:
             adamw_p.append(p)
     muon = torch.optim.Muon(muon_p, lr=cfg.lr, weight_decay=cfg.weight_decay)
-    adamw = torch.optim.AdamW(adamw_p, lr=cfg.lr, weight_decay=cfg.weight_decay, betas=(0.9, 0.95))
+    adamw = torch.optim.AdamW(adamw_p, lr=cfg.lr, weight_decay=cfg.weight_decay, betas=(0.9, 0.95), fused=True)
     return muon, adamw
 
 
