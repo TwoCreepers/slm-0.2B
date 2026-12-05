@@ -9,3 +9,11 @@ default:
 # 用 config/config.toml 训练
 train:
     $Env:TRITON_DEFAULT_FP_FUSION = "1"; uv run slm-train --config config/config.toml --compile
+
+# 用 config/config.toml 校准 exit 头（自动取最新 ckpt）
+calibrate:
+    $Env:TRITON_DEFAULT_FP_FUSION = "1"; uv run slm-calibrate --config config/config.toml
+
+# 用 config/config.toml 训练 + 校准一条龙
+pipeline:
+    $Env:TRITON_DEFAULT_FP_FUSION = "1"; uv run slm-pipeline --config config/config.toml

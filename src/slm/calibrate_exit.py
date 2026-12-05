@@ -187,9 +187,12 @@ def main():
         ckpt_path = latest_ckpt(ckpt_dir)
 
     model, cfg, payload = load_model(ckpt_path, args.device)
+    file_cfg = SLMConfig.load(cfg_path) if cfg_path is not None else None
+    if file_cfg is not None:
+        cfg.data_dir = file_cfg.data_dir
     if args.data:
         cfg.data_dir = args.data
-    calib = cfg.calibration
+    calib = file_cfg.calibration if file_cfg is not None else cfg.calibration
     steps = args.steps if args.steps is not None else calib.steps
     lr = args.lr if args.lr is not None else calib.lr
     delta = args.delta if args.delta is not None else calib.delta
@@ -205,7 +208,8 @@ def main():
     tok, msk, meta = load_blocks(cfg.data_dir)
     print(
         f"[calibrate] ckpt={ckpt_path} step={payload.get('step')} "
-        f"steps={steps} depths={depths} delta={delta} data={cfg.data_dir}",
+        f"steps={steps} depths={depths} delta={delta} data={cfg.data_dir} "
+        f"config={cfg_path if cfg_path is not None else 'ckpt 内置'}",
         flush=True,
     )
     metrics = calibrate(
