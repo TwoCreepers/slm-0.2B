@@ -52,6 +52,7 @@ _FIELD_META: dict[str, tuple[str, str]] = {
     "train_exit_head": ("adaptive", "exit 头是否参与训练；False=冻结，留给校准"),
     "depth_schedule": ("adaptive", "每批随机 loop 步数（省训练算力）"),
     "depth_min": ("adaptive", "深度调度下限（>=1）"),
+    "depth_weights": ("adaptive", "深度采样权重，如 8:1, 12:2, 16:4；空 = 均匀"),
     "log_every": ("logging", "TensorBoard 刷日志步数"),
     "ckpt_dir": ("checkpoint", "检查点目录"),
     "keep_last_k": ("checkpoint", "滚动检查点：只保留最近 k 个"),
@@ -143,6 +144,7 @@ class SLMConfig:
     train_exit_head: bool = False  # False: 冻结 exit 头（留给校准）
     depth_schedule: bool = True  # 每批随机 loop 步数（训练省算力）
     depth_min: int = 4  # 深度调度下限
+    depth_weights: str = ""  # 深度采样权重，如 "8:1, 12:2, 16:4"；空 = 均匀
     # ---- exit 头校准 ----
     calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
     # ---- 日志 ----

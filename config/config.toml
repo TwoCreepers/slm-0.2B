@@ -61,6 +61,7 @@ exit_lambda = 1e-3  # 早退正则权重
 train_exit_head = false  # exit 头是否参与训练；False=冻结，留给校准
 depth_schedule = true  # 每批随机 loop 步数（省训练算力）
 depth_min = 4  # 深度调度下限（>=1）
+depth_weights = ""  # 深度采样权重，如 "8:1, 12:2, 16:4"；空 = 均匀
 
 # exit 头校准（slm-calibrate / slm-pipeline）
 [calibration]

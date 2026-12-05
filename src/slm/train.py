@@ -48,6 +48,44 @@ def lr_schedule(step, warmup, max_steps, min_lr_ratio, warmup_start_ratio=0.0):
     return min_lr_ratio + 0.5 * (1 + math.cos(math.pi * p)) * (1 - min_lr_ratio)
 
 
+def build_depth_sampler(cfg):
+    """解析 [adaptive].depth_weights（如 "8:1, 16:4"）；空返回 None（均匀采样）。"""
+    spec = cfg.depth_weights.strip()
+    if not spec:
+        return None
+    low = min(max(1, cfg.depth_min), cfg.max_loop)
+    weights: dict[int, float] = {}
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            depth_str, weight_str = item.split(":")
+            depth, weight = int(depth_str), float(weight_str)
+        except ValueError as exc:
+            raise ValueError(f"depth_weights 格式错误: {item!r}（应为 深度:权重，如 8:1, 16:4）") from exc
+        if not low <= depth <= cfg.max_loop:
+            raise ValueError(f"depth_weights 深度 {depth} 超出范围 [{low}, {cfg.max_loop}]")
+        if weight < 0:
+            raise ValueError(f"depth_weights 深度 {depth} 的权重不能为负")
+        if depth in weights:
+            raise ValueError(f"depth_weights 深度 {depth} 重复定义")
+        weights[depth] = weight
+    if not weights or sum(weights.values()) <= 0:
+        raise ValueError("depth_weights 至少需要一个正权重")
+    depths = sorted(weights)
+    return depths, [weights[d] for d in depths]
+
+
+def sample_depth(cfg, schedule: bool, sampler, low: int) -> int:
+    if not schedule:
+        return cfg.max_loop
+    if sampler is None:
+        return random.randint(low, cfg.max_loop)
+    depths, weights = sampler
+    return random.choices(depths, weights=weights, k=1)[0]
+
+
 def build_optimizers(model, cfg):
     muon_p, adamw_p = [], []
     for name, p in model.named_parameters():
@@ -182,8 +220,12 @@ def main():
         print("注意: train_exit_head=True，已禁用深度调度（exit 头只在满深度下训练）。")
     schedule_depth = cfg.depth_schedule and not want_exits
     depth_low = min(max(1, cfg.depth_min), cfg.max_loop) if schedule_depth else cfg.max_loop
+    depth_sampler = build_depth_sampler(cfg) if schedule_depth else None
     if schedule_depth:
-        print(f"深度调度: 每批随机 loop 步数 [{depth_low}, {cfg.max_loop}]")
+        if depth_sampler is None:
+            print(f"深度调度: 每批随机 loop 步数 [{depth_low}, {cfg.max_loop}]（均匀）")
+        else:
+            print(f"深度调度: 按权重采样 {dict(zip(*depth_sampler, strict=True))}")
     if compile_model:
         print("torch.compile: 开启（单 loop block）")
 
@@ -199,7 +241,7 @@ def main():
             for step in range(start_step, cfg.max_steps):
                 if interrupt.requested:
                     break
-                loops = random.randint(depth_low, cfg.max_loop) if schedule_depth else cfg.max_loop
+                loops = sample_depth(cfg, schedule_depth, depth_sampler, depth_low)
                 model.loop.moe._acc_counts = None  # 本步清零
                 idx = np.random.randint(0, n_blocks, cfg.batch_size)
                 tokens = torch.from_numpy(tok[idx]).to(device, dtype=torch.int64, non_blocking=True)
