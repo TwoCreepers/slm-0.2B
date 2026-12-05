@@ -51,6 +51,7 @@ bytes [L, L<=8192]
 - ❓ 特殊 token 清单：💡 建议 `<bos>=256,<eos>=257,<pad>=258`，共 259；无需 `<unk>`。是否要 `<mask>` 待定。
 - ✅ 上下文 8192 byte。注意中文 1 字 ≈ 3 byte，8192 byte ≈ 2730 汉字。
 - 数据：UTF-8 → 字节序列 → 特殊 token 包裹 → 右移做 LM 目标。
+- ✅ loss-mask（标准 SFT）：只在 assistant 文本字节 + 其结尾 EOS 算 loss；user 文本、BOS、PAD 全屏蔽（另存 `loss_mask.bin`，uint8）。
 
 ## 4. 前端编码器
 
@@ -160,6 +161,8 @@ out = scores · v
 - ✅ 推理：按退出信号 per-token 早退（真正省算力处）。
 - ✅ 尽量 torch.compile；序列维动态用 `mark_dynamic`；无 1d conv（天然规避其动态形状坑）。
 - 💡 MoE scatter/gather 用整块索引/`index_put`，避免逐 token 循环造成 graph break。
+- ✅ **torch.compile 自动求导**：训练前设 `torch._dynamo.config.compiled_autograd = True`（编译 backward）与 `torch._dynamo.config.capture_scalar_outputs = True`（支持 `.item()` 读标量不打断图）。
+- ✅ `torch.set_float32_matmul_precision("high")`（TF32 fp32 matmul，配合 bf16 AMP）。
 
 ## 12. 训练基础设施
 
