@@ -6,10 +6,9 @@ import argparse
 import math
 import random
 import signal
-from collections.abc import Callable
 from pathlib import Path
 from types import FrameType, TracebackType
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import torch
@@ -37,19 +36,6 @@ def compute_exit_loss(exits, patch_mask):
         cost = cost + (t + 1) * stay * p
         stay = stay * (1 - p)
     cost = cost + (len(exits) + 1) * stay  # 从未退出的惩罚
-    return (cost * patch_mask).sum() / patch_mask.sum().clamp(min=1)
-
-
-def expected_loop_count(exits, patch_mask):
-    """按早退概率估计当前 batch 的平均 loop 次数（token 期望，patch mask 加权；未退出按 max_loop 计）。"""
-    base = exits[0].float()
-    stay = torch.ones_like(base)
-    cost = torch.zeros_like(base)
-    for t, e in enumerate(exits):
-        p = torch.sigmoid(e.float())
-        cost = cost + (t + 1) * stay * p
-        stay = stay * (1 - p)
-    cost = cost + len(exits) * stay
     return (cost * patch_mask).sum() / patch_mask.sum().clamp(min=1)
 
 
@@ -144,7 +130,6 @@ def main():
     ap.add_argument("--max-steps", type=int, default=None)
     ap.add_argument("--batch-size", type=int, default=None)
     ap.add_argument("--save-every", type=int, default=None, help="每多少步保存一次检查点（<=0 关闭周期保存）")
-    ap.add_argument("--probe-every", type=int, default=None, help="每隔多少步打印平均 loop 次数（<=0 关闭）")
     ap.add_argument("--ckpt", type=str, default=None, help="resume checkpoint 路径")
     ap.add_argument("--compile", action="store_true")
     args = ap.parse_args()
@@ -161,8 +146,6 @@ def main():
         cfg.batch_size = args.batch_size
     if args.save_every is not None:
         cfg.save_every = args.save_every
-    if args.probe_every is not None:
-        cfg.probe_every = args.probe_every
 
     set_seed(cfg.seed)
     device = "cuda"
@@ -171,7 +154,6 @@ def main():
     n_blocks = meta["n_blocks"]
 
     model = SLM(cfg).to(device)
-    run_model: Callable[..., Any] = model
     model.loop.moe._acc_counts = None
     muon, adamw = build_optimizers(model, cfg)
     start_step = 0
@@ -184,12 +166,21 @@ def main():
         print(f"从 {args.ckpt} 续炼，起始 step {start_step}")
 
     if args.compile:
-        run_model = cast(Callable[..., Any], torch.compile(model, mode="max-autotune"))
+        # 单 block 会在一训练步内被调用多次；max-autotune 的 CUDA Graphs 会覆盖累积梯度，故关掉
+        model.loop.compile_block()
 
     writer = SummaryWriter(log_dir=str(Path(cfg.ckpt_dir) / "tb"))
     interrupt = _InterruptGuard()
     last_step = start_step - 1
     saved_step: int | None = None
+
+    want_exits = cfg.train_exit_head
+    if want_exits and cfg.depth_schedule:
+        print("注意: train_exit_head=True，已禁用深度调度（exit 头只在满深度下训练）。")
+    schedule_depth = cfg.depth_schedule and not want_exits
+    depth_low = min(max(1, cfg.depth_min), cfg.max_loop) if schedule_depth else cfg.max_loop
+    if schedule_depth:
+        print(f"深度调度: 每批随机 loop 步数 [{depth_low}, {cfg.max_loop}]")
 
     def save_at(step: int) -> None:
         nonlocal saved_step
@@ -203,6 +194,7 @@ def main():
             for step in range(start_step, cfg.max_steps):
                 if interrupt.requested:
                     break
+                loops = random.randint(depth_low, cfg.max_loop) if schedule_depth else cfg.max_loop
                 model.loop.moe._acc_counts = None  # 本步清零
                 idx = np.random.randint(0, n_blocks, cfg.batch_size)
                 tokens = torch.from_numpy(tok[idx]).to(device, dtype=torch.int64, non_blocking=True)
@@ -213,15 +205,19 @@ def main():
                 patch_mask = mask[:, : Lp * cfg.patch_size].view(B, Lp, cfg.patch_size).any(dim=-1).float()
 
                 with torch.autocast("cuda", dtype=torch.bfloat16):
-                    logits, exits = run_model(tokens, return_exits=True)
+                    if want_exits:
+                        logits, exits = model(tokens, return_exits=True, loop_steps=loops)
+                        loss_exit = compute_exit_loss(exits, patch_mask)
+                    else:
+                        logits = model(tokens, loop_steps=loops)
+                        loss_exit = None
                     shift = logits[:, :-1].float()
                     target = tokens[:, 1:]
                     ce = F.cross_entropy(shift.reshape(-1, cfg.vocab_size), target.reshape(-1), reduction="none")
                     ce = ce.view(B, -1)
                     lm_mask = mask[:, 1:]
                     loss_ce = (ce * lm_mask).sum() / lm_mask.sum().clamp(min=1)
-                    loss_exit = compute_exit_loss(exits, patch_mask)
-                    loss = loss_ce + cfg.exit_lambda * loss_exit
+                    loss = loss_ce if loss_exit is None else loss_ce + cfg.exit_lambda * loss_exit
 
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
@@ -246,23 +242,14 @@ def main():
                 if step % cfg.log_every == 0 or step < 3:
                     writer.add_scalar("loss", loss.item(), step)
                     writer.add_scalar("loss_ce", loss_ce.item(), step)
-                    writer.add_scalar("loss_exit", loss_exit.item(), step)
+                    writer.add_scalar("loops", loops, step)
+                    if loss_exit is not None:
+                        writer.add_scalar("loss_exit", loss_exit.item(), step)
                     writer.add_scalar("lr", lr, step)
-                    print(
-                        f"step {step}: loss={loss.item():.4f} ce={loss_ce.item():.4f} "
-                        f"exit={loss_exit.item():.4f} lr={lr:.2e}",
-                        flush=True,
-                    )
-
-                # 小探针：当前 batch 的平均 loop 次数（早退期望）
-                if cfg.probe_every > 0 and step % cfg.probe_every == 0:
-                    with torch.no_grad():
-                        avg_loop = float(expected_loop_count(exits, patch_mask))
-                    print(
-                        f"[probe] step {step}: 平均 loop 次数 = {avg_loop:.3f}（max_loop={cfg.max_loop}）",
-                        flush=True,
-                    )
-                    writer.add_scalar("probe/avg_loop", avg_loop, step)
+                    msg = f"step {step}: loss={loss.item():.4f} ce={loss_ce.item():.4f} loops={loops}"
+                    if loss_exit is not None:
+                        msg += f" exit={loss_exit.item():.4f}"
+                    print(f"{msg} lr={lr:.2e}", flush=True)
 
                 last_step = step  # step 已完整跑完，可安全保存
                 if cfg.save_every > 0 and step > 0 and step % cfg.save_every == 0:

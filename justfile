@@ -8,4 +8,4 @@ default:
 
 # 用 config/config.toml 训练
 train:
-    $Env:TRITON_DEFAULT_FP_FUSION = "1"; uv run slm-train --config config/config.toml
+    $Env:TRITON_DEFAULT_FP_FUSION = "1"; uv run slm-train --config config/config.toml --compile

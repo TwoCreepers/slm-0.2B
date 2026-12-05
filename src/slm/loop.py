@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
@@ -28,6 +30,11 @@ class LoopBlock(nn.Module):
         self.exit_head = nn.Linear(d, 1, bias=False)
         self.exit_emb = nn.Parameter(torch.zeros(cfg.max_loop))
         self.rope_main = RoPE(cfg.rope_dim, cfg.rope_base_main, cfg.max_len // cfg.patch_size)
+        self._compiled_block: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None
+
+    def compile_block(self, mode: str = "max-autotune-no-cudagraphs") -> None:
+        """只编译单次循环：循环控制留在 Python 层，这样步数可以动态变（早退/深度调度）。"""
+        object.__setattr__(self, "_compiled_block", torch.compile(self._block_fn, mode=mode))
 
     def _block_fn(self, z, g_attn):
         """attention + moe 子层（checkpoint 重算目标）。返回 (z, 残差前特征 f)。"""
@@ -36,20 +43,30 @@ class LoopBlock(nn.Module):
         z = z + f
         return z, f
 
-    def forward(self, x_flows, return_exits=False):
+    def forward(self, x_flows, return_exits=False, steps=None, collect_states=False):
+        total = self.cfg.max_loop if steps is None else steps
+        total = max(1, min(int(total), self.cfg.max_loop))
+        block = self._compiled_block or self._block_fn
         exits: list[torch.Tensor] = []
-        for t in range(self.cfg.max_loop):
+        states: list[torch.Tensor] = []
+        feats: list[torch.Tensor] = []
+        for t in range(total):
             g_attn = self.cfg.loop_group_of(t, "attn")
             g_mhc = self.cfg.loop_group_of(t, "mhc")
             z = self.mhc.pre_mix(x_flows, g_mhc)
             z = z + self.step_emb[t]
             if self.cfg.use_checkpoint and z.requires_grad:
-                z, f = checkpoint(self._block_fn, z, g_attn, use_reentrant=False)
+                z, f = checkpoint(block, z, g_attn, use_reentrant=False)
             else:
-                z, f = self._block_fn(z, g_attn)
-            exit_logit = self.exit_head(f).squeeze(-1) + self.exit_emb[t]
-            exits.append(exit_logit)
+                z, f = block(z, g_attn)
+            if return_exits:
+                exits.append(self.exit_head(f).squeeze(-1) + self.exit_emb[t])
             x_flows = self.mhc.step(x_flows, z, g_mhc)
+            if collect_states:
+                states.append(x_flows)
+                feats.append(f)
+        if collect_states:
+            return x_flows, states, feats, exits
         if return_exits:
             return x_flows, exits
         return x_flows

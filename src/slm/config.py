@@ -10,59 +10,75 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, get_args, get_origin, get_type_hints
 
-# 字段 -> (分组标题, 行内注释)，用于生成带注释的 TOML（to_toml）。
+# 字段 -> (TOML 表名, 行内注释)，用于生成带表结构的 TOML（to_toml）。
 _FIELD_META: dict[str, tuple[str, str]] = {
-    "vocab_size": ("词表 / 数据", "256 字节 + BOS/EOS/PAD，共 259"),
-    "max_len": ("词表 / 数据", "byte 长度，需为 16 的倍数（patch 对齐）"),
-    "d_model": ("维度", "隐藏维度"),
-    "rope_dim": ("维度", "只旋转前 rope_dim 维（其余直通）"),
-    "rope_base": ("维度", "前端/后端 RoPE base（byte 分辨率）"),
-    "rope_base_main": ("维度", "主层 RoPE base（patch 分辨率），建议 /16 起步扫"),
-    "swa_window": ("滑窗", "因果滑窗：self + 前 swa_window-1 个 token，可跨 patch"),
-    "down_factor": ("下/上采样", "每次下采样倍数"),
-    "n_down": ("下/上采样", "下采样次数，patch = down_factor ** n_down 个 byte"),
-    "n_heads": ("主层 Loop", "主层注意力头数"),
-    "n_kv_heads": ("主层 Loop", "KV 头数，q:k = n_heads:n_kv_heads（GQA）"),
-    "max_loop": ("主层 Loop", "最大循环步数"),
-    "min_loop": ("主层 Loop", "最小循环步数（推理早退下限）"),
-    "mhc_n": ("主层 Loop", "mHC 并行残差流数"),
-    "attn_loop_group_boundaries": ("主层 Loop", "注意力投影循环分组边界（左闭右开）"),
-    "mhc_loop_group_boundaries": ("主层 Loop", "mHC 映射循环分组边界（左闭右开）"),
-    "n_experts": ("MoE", "专家数"),
-    "n_shared": ("MoE", "共享专家数"),
-    "m_exp": ("MoE", "专家中间维（0.2B 目标）"),
-    "moe_topk": ("MoE", "每 token 激活的专家数"),
-    "moe_gate": ("MoE", "门控函数名"),
-    "tie_embedding": ("输出", "输出头与 embedding 共享权重"),
-    "data_dir": ("训练", "tokenized 数据目录"),
-    "batch_size": ("训练", "每步样本数"),
-    "grad_accum_steps": ("训练", "梯度累积步数"),
-    "seed": ("训练", "随机种子"),
-    "max_grad_norm": ("训练", "梯度裁剪阈值"),
-    "use_checkpoint": ("训练", "Loop 每步激活重算（省显存）"),
-    "exit_lambda": ("训练", "早退正则权重"),
-    "log_every": ("训练", "TensorBoard 刷日志步数"),
-    "probe_every": ("训练", "每隔多少步打印一次平均 loop 次数（<=0 关闭）"),
-    "lr": ("训练", "峰值学习率"),
-    "weight_decay": ("训练", "权重衰减"),
-    "warmup_steps": ("训练", "warmup 步数"),
-    "warmup_start_ratio": ("训练", "warmup 起始学习率系数（相对峰值，非 0 起涨）"),
-    "max_steps": ("训练", "总训练步数"),
-    "min_lr": ("训练", "余弦退火终点学习率"),
-    "amp_dtype": ("训练", "混合精度类型（bf16，无需 grad scaler）"),
-    "ckpt_dir": ("训练", "检查点目录"),
-    "keep_last_k": ("训练", "滚动检查点：只保留最近 k 个"),
-    "save_every": ("训练", "每多少步保存一次检查点（<=0 表示只在结束/中断时保存）"),
-    "save_config_copy": ("训练", "ckpt 同目录存 config 副本"),
+    "vocab_size": ("data", "256 字节 + BOS/EOS/PAD，共 259"),
+    "max_len": ("data", "byte 长度，需为 16 的倍数（patch 对齐）"),
+    "data_dir": ("data", "tokenized 数据目录"),
+    "d_model": ("model", "隐藏维度"),
+    "rope_dim": ("model", "只旋转前 rope_dim 维（其余直通）"),
+    "rope_base": ("model", "前端/后端 RoPE base（byte 分辨率）"),
+    "rope_base_main": ("model", "主层 RoPE base（patch 分辨率），建议 /16 起步扫"),
+    "swa_window": ("model", "因果滑窗：self + 前 swa_window-1 个 token，可跨 patch"),
+    "down_factor": ("model", "每次下采样倍数"),
+    "n_down": ("model", "下采样次数，patch = down_factor ** n_down 个 byte"),
+    "n_heads": ("loop", "主层注意力头数"),
+    "n_kv_heads": ("loop", "KV 头数，q:k = n_heads:n_kv_heads（GQA）"),
+    "max_loop": ("loop", "最大循环步数"),
+    "min_loop": ("loop", "最小循环步数（推理早退下限）"),
+    "mhc_n": ("loop", "mHC 并行残差流数"),
+    "attn_loop_group_boundaries": ("loop", "注意力投影循环分组边界（左闭右开）"),
+    "mhc_loop_group_boundaries": ("loop", "mHC 映射循环分组边界（左闭右开）"),
+    "n_experts": ("moe", "专家数"),
+    "n_shared": ("moe", "共享专家数"),
+    "m_exp": ("moe", "专家中间维（0.2B 目标）"),
+    "moe_topk": ("moe", "每 token 激活的专家数"),
+    "moe_gate": ("moe", "门控函数名"),
+    "tie_embedding": ("head", "输出头与 embedding 共享权重"),
+    "batch_size": ("train", "每步样本数"),
+    "grad_accum_steps": ("train", "梯度累积步数"),
+    "seed": ("train", "随机种子"),
+    "max_grad_norm": ("train", "梯度裁剪阈值"),
+    "use_checkpoint": ("train", "Loop 每步激活重算（省显存）"),
+    "lr": ("train", "峰值学习率"),
+    "weight_decay": ("train", "权重衰减"),
+    "warmup_steps": ("train", "warmup 步数"),
+    "warmup_start_ratio": ("train", "warmup 起始学习率系数（相对峰值，非 0 起涨）"),
+    "max_steps": ("train", "总训练步数"),
+    "min_lr": ("train", "余弦退火终点学习率"),
+    "amp_dtype": ("train", "混合精度类型（bf16，无需 grad scaler）"),
+    "exit_lambda": ("adaptive", "早退正则权重"),
+    "train_exit_head": ("adaptive", "exit 头是否参与训练；False=冻结，留给校准"),
+    "depth_schedule": ("adaptive", "每批随机 loop 步数（省训练算力）"),
+    "depth_min": ("adaptive", "深度调度下限（>=1）"),
+    "log_every": ("logging", "TensorBoard 刷日志步数"),
+    "ckpt_dir": ("checkpoint", "检查点目录"),
+    "keep_last_k": ("checkpoint", "滚动检查点：只保留最近 k 个"),
+    "save_every": ("checkpoint", "每多少步保存一次检查点（<=0 表示只在结束/中断时保存）"),
+    "save_config_copy": ("checkpoint", "ckpt 同目录存 config 副本"),
+}
+
+# TOML 表名 -> 表头上方的中文说明。
+_TABLE_TITLES: dict[str, str] = {
+    "data": "数据 / 词表",
+    "model": "模型结构（维度 / 滑窗 / 下上采样）",
+    "loop": "主层 Loop",
+    "moe": "MoE",
+    "head": "输出头",
+    "train": "训练超参（优化器 / 学习率 / AMP）",
+    "adaptive": "自适应深度 / 早退",
+    "logging": "日志",
+    "checkpoint": "检查点",
 }
 
 
 @dataclass
 class SLMConfig:
-    # ---- 词表 / 数据 ----
+    # ---- 数据 / 词表 ----
     vocab_size: int = 259  # 256 字节 + BOS/EOS/PAD
     max_len: int = 8192  # byte，=16 的倍数（patch 对齐）
-    # ---- 维度 ----
+    data_dir: str = "data"
+    # ---- 模型结构 ----
     d_model: int = 640
     rope_dim: int = 64
     rope_base: float = 10000.0  # 前端/后端（byte 分辨率）
@@ -86,18 +102,14 @@ class SLMConfig:
     m_exp: int = 768  # 0.2B 目标
     moe_topk: int = 8
     moe_gate: str = "sqrtsoftplus"
-    # ---- 输出 ----
+    # ---- 输出头 ----
     tie_embedding: bool = True
-    # ---- 训练 ----
-    data_dir: str = "data"
+    # ---- 训练超参 ----
     batch_size: int = 4
     grad_accum_steps: int = 1
     seed: int = 42
     max_grad_norm: float = 1.0
     use_checkpoint: bool = True  # Loop 每步激活重算（省显存）
-    exit_lambda: float = 1e-3
-    log_every: int = 50  # TensorBoard 刷日志步数
-    probe_every: int = 50  # 每隔多少步打印平均 loop 次数（<=0 关闭）
     lr: float = 3e-4
     weight_decay: float = 0.1
     warmup_steps: int = 1000
@@ -105,6 +117,14 @@ class SLMConfig:
     max_steps: int = 100000
     min_lr: float = 1e-7
     amp_dtype: str = "bfloat16"  # bf16，无需 grad scaler
+    # ---- 自适应深度 / 早退 ----
+    exit_lambda: float = 1e-3
+    train_exit_head: bool = False  # False: 冻结 exit 头（留给校准）
+    depth_schedule: bool = True  # 每批随机 loop 步数（训练省算力）
+    depth_min: int = 4  # 深度调度下限
+    # ---- 日志 ----
+    log_every: int = 50  # TensorBoard 刷日志步数
+    # ---- 检查点 ----
     ckpt_dir: str = "checkpoints"
     keep_last_k: int = 3  # 滚动检查点，只留最近 k 个
     save_every: int = 1000  # 每多少步存一次 ckpt（<=0 关闭周期保存）
@@ -153,20 +173,25 @@ class SLMConfig:
         return cls(**values)
 
     def to_toml(self) -> str:
-        """序列化成带注释的 TOML 文本。"""
+        """序列化成带表结构（[model]/[loop]/[moe]/[head]/[train]）的 TOML 文本。"""
         lines = [
             "# SLM 配置（TOML）。字段与 src/slm/config.py 的 SLMConfig 一一对应。",
-            "# 以默认值为模板生成：布尔写 true/false，数组写 [1, 2, 3]；未知字段会报错。",
-            "",
+            "# 以默认值为模板生成：布尔写 true/false，数组写 [1, 2, 3]；未知字段/类型错误会报错。",
         ]
-        section = ""
+        table = ""
+        seen: set[str] = set()
         for field in dataclasses.fields(self):
-            title, comment = _FIELD_META.get(field.name, ("", ""))
-            if title and title != section:
-                if section:
-                    lines.append("")
-                lines.append(f"# ---------------- {title} ----------------")
-                section = title
+            name, comment = _FIELD_META.get(field.name, ("train", ""))
+            if name != table:
+                if name in seen:
+                    raise ValueError(f"TOML 表 {name} 的字段不连续，无法生成合法 TOML")
+                seen.add(name)
+                lines.append("")
+                title = _TABLE_TITLES.get(name)
+                if title:
+                    lines.append(f"# {title}")
+                lines.append(f"[{name}]")
+                table = name
             line = f"{field.name} = {_toml_literal(getattr(self, field.name))}"
             lines.append(f"{line}  # {comment}" if comment else line)
         return "\n".join(lines) + "\n"
