@@ -74,6 +74,7 @@ def calibrate(
     depths: list[int],
     delta: float,
     log_every: int,
+    compile_model: bool = False,
 ) -> dict[str, Any]:
     """按「相对满深度 CE 的容差」标注每个 patch 的最早可停深度，只训练 exit head。"""
     for p in model.parameters():
@@ -87,6 +88,14 @@ def calibrate(
     min_loop = max(1, cfg.min_loop)
     max_loop = cfg.max_loop
     amp_device = "cuda" if device.startswith("cuda") else "cpu"
+    if compile_model:
+        encode = torch.compile(model.encode, mode="max-autotune-no-cudagraphs")
+        decode = torch.compile(model.decode, mode="max-autotune-no-cudagraphs")
+        model.loop.compile_block()
+        print("[calibrate] 已编译 encode / loop block / decode", flush=True)
+    else:
+        encode = model.encode
+        decode = model.decode
     label_hist = torch.zeros(max_loop + 1, dtype=torch.long)
     label_sum = 0.0
     label_cnt = 0
@@ -101,12 +110,12 @@ def calibrate(
         valid = mask[:, : lp * patch_size].view(b, lp, patch_size).any(dim=-1).float()
 
         with torch.no_grad(), torch.autocast(amp_device, dtype=torch.bfloat16):
-            x_flows = model.encode(tokens)
+            x_flows = encode(tokens)
             _, states, feats, _ = model.loop(x_flows, collect_states=True)
-            ce_full = patch_ce(model.decode(states[max_loop - 1]), tokens, patch_size)
+            ce_full = patch_ce(decode(states[max_loop - 1]), tokens, patch_size)
             labels = torch.full((b, lp), max_loop, dtype=torch.long, device=device)
             for d in depths:
-                ce_d = patch_ce(model.decode(states[d - 1]), tokens, patch_size)
+                ce_d = patch_ce(decode(states[d - 1]), tokens, patch_size)
                 ok = ce_d <= ce_full + delta
                 labels = torch.where(ok, torch.minimum(labels, torch.full_like(labels, d)), labels)
             labels = labels.clamp_min(min_loop)
@@ -153,11 +162,16 @@ def main():
     ap.add_argument("--ckpt", default=None, help="训练 ckpt；省略则用 ckpt_dir 下最新")
     ap.add_argument("--config", default=None, help="配置文件（仅用于定位 ckpt_dir）")
     ap.add_argument("--data", default=None, help="覆盖 data_dir")
-    ap.add_argument("--steps", type=int, default=300, help="校准批次数")
-    ap.add_argument("--lr", type=float, default=1e-3)
-    ap.add_argument("--batch-size", type=int, default=None, help="默认用配置里的 batch_size")
-    ap.add_argument("--depths", default=None, help="采样的 decode 深度，如 2,4,8,16（默认 log 间隔取 4 个）")
-    ap.add_argument("--delta", type=float, default=0.1, help="相对满深度 CE 的容差（nats）")
+    ap.add_argument("--steps", type=int, default=None, help="校准批次数；默认取配置 [calibration].steps")
+    ap.add_argument("--lr", type=float, default=None, help="默认取配置 [calibration].lr")
+    ap.add_argument(
+        "--batch-size", type=int, default=None, help="默认取配置 [calibration].batch_size（0=沿用 batch_size）"
+    )
+    ap.add_argument("--depths", default=None, help="decode 深度，如 2,4,8,16；默认取配置 [calibration].depths")
+    ap.add_argument("--delta", type=float, default=None, help="默认取配置 [calibration].delta")
+    ap.add_argument(
+        "--compile", action="store_true", default=None, help="编译主干前向；默认取配置 [calibration].compile"
+    )
     ap.add_argument("--out", default=None)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--log-every", type=int, default=20)
@@ -175,13 +189,23 @@ def main():
     model, cfg, payload = load_model(ckpt_path, args.device)
     if args.data:
         cfg.data_dir = args.data
-    batch_size = args.batch_size or cfg.batch_size
-    depths = parse_depths(args.depths, cfg.max_loop)
+    calib = cfg.calibration
+    steps = args.steps if args.steps is not None else calib.steps
+    lr = args.lr if args.lr is not None else calib.lr
+    delta = args.delta if args.delta is not None else calib.delta
+    compile_model = args.compile if args.compile is not None else calib.compile
+    batch_size = args.batch_size or calib.batch_size or cfg.batch_size
+    if args.depths:
+        depths = parse_depths(args.depths, cfg.max_loop)
+    elif calib.depths:
+        depths = parse_depths(",".join(str(d) for d in calib.depths), cfg.max_loop)
+    else:
+        depths = parse_depths(None, cfg.max_loop)
 
     tok, msk, meta = load_blocks(cfg.data_dir)
     print(
         f"[calibrate] ckpt={ckpt_path} step={payload.get('step')} "
-        f"depths={depths} delta={args.delta} data={cfg.data_dir}",
+        f"steps={steps} depths={depths} delta={delta} data={cfg.data_dir}",
         flush=True,
     )
     metrics = calibrate(
@@ -191,12 +215,13 @@ def main():
         msk,
         int(meta["n_blocks"]),
         args.device,
-        args.steps,
-        args.lr,
+        steps,
+        lr,
         batch_size,
         depths,
-        args.delta,
+        delta,
         args.log_every,
+        compile_model,
     )
 
     step = int(payload.get("step", 0))
@@ -205,7 +230,7 @@ def main():
     calibrated = dict(payload)
     calibrated["model"] = model.state_dict()
     calibrated["config"] = cfg.to_dict()
-    calibrated["exit_calibration"] = {"depths": depths, "delta": args.delta, "steps": args.steps, **metrics}
+    calibrated["exit_calibration"] = {"depths": depths, "delta": delta, "steps": steps, "lr": lr, **metrics}
     torch.save(calibrated, out)
     print(f"[calibrate] 已保存: {out}", flush=True)
 

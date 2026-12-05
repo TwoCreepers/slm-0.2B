@@ -36,19 +36,26 @@ def main() -> int:
     ap.add_argument("--config", default=None, help="配置文件；默认 config/config.toml")
     ap.add_argument("--max-steps", type=int, default=None, help="覆盖训练步数")
     ap.add_argument("--data", default=None, help="覆盖 data_dir")
-    ap.add_argument("--compile", action="store_true", help="训练时编译单次 loop block")
+    ap.add_argument("--compile", action="store_true", default=None, help="覆盖配置 [train].compile")
     ap.add_argument("--ckpt", default=None, help="已有 ckpt：跳过训练，直接校准该文件")
     ap.add_argument("--skip-train", action="store_true")
     ap.add_argument("--skip-calib", action="store_true")
-    ap.add_argument("--calib-steps", type=int, default=300)
-    ap.add_argument("--calib-lr", type=float, default=1e-3)
-    ap.add_argument("--calib-delta", type=float, default=0.1)
-    ap.add_argument("--depths", default=None, help="校准 decode 深度，如 2,4,8,16")
+    ap.add_argument("--calib-steps", type=int, default=None, help="覆盖配置 [calibration].steps")
+    ap.add_argument("--calib-lr", type=float, default=None, help="覆盖配置 [calibration].lr")
+    ap.add_argument("--calib-delta", type=float, default=None, help="覆盖配置 [calibration].delta")
+    ap.add_argument("--depths", default=None, help="覆盖配置 [calibration].depths，如 2,4,8,16")
+    ap.add_argument("--calib-compile", action="store_true", default=None, help="覆盖配置 [calibration].compile")
     ap.add_argument("--out", default=None, help="校准后 ckpt 输出路径")
     args = ap.parse_args()
 
     cfg_path = Path(args.config) if args.config else Path("config/config.toml")
     cfg = SLMConfig.load(cfg_path) if cfg_path.is_file() else SLMConfig()
+    calib = cfg.calibration
+    calib_steps = args.calib_steps if args.calib_steps is not None else calib.steps
+    calib_lr = args.calib_lr if args.calib_lr is not None else calib.lr
+    calib_delta = args.calib_delta if args.calib_delta is not None else calib.delta
+    calib_compile = args.calib_compile if args.calib_compile is not None else calib.compile
+    train_compile = args.compile if args.compile is not None else cfg.compile
     ckpt = Path(args.ckpt) if args.ckpt else None
 
     if not args.skip_train and ckpt is None:
@@ -59,7 +66,7 @@ def main() -> int:
             cmd += ["--data", args.data]
         if args.max_steps:
             cmd += ["--max-steps", str(args.max_steps)]
-        if args.compile:
+        if train_compile:
             cmd.append("--compile")
         rc = _run(cmd)
         if rc == 130:
@@ -84,16 +91,22 @@ def main() -> int:
         "--ckpt",
         str(ckpt),
         "--steps",
-        str(args.calib_steps),
+        str(calib_steps),
         "--lr",
-        str(args.calib_lr),
+        str(calib_lr),
         "--delta",
-        str(args.calib_delta),
+        str(calib_delta),
     ]
     if args.data:
         cmd += ["--data", args.data]
     if args.depths:
         cmd += ["--depths", args.depths]
+    elif calib.depths:
+        cmd += ["--depths", ",".join(str(d) for d in calib.depths)]
+    if calib.batch_size:
+        cmd += ["--batch-size", str(calib.batch_size)]
+    if calib_compile:
+        cmd.append("--compile")
     if args.out:
         cmd += ["--out", args.out]
     rc = _run(cmd)

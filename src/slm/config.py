@@ -6,7 +6,7 @@ import dataclasses
 import json
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, get_args, get_origin, get_type_hints
 
@@ -40,6 +40,7 @@ _FIELD_META: dict[str, tuple[str, str]] = {
     "seed": ("train", "随机种子"),
     "max_grad_norm": ("train", "梯度裁剪阈值"),
     "use_checkpoint": ("train", "Loop 每步激活重算（省显存）"),
+    "compile": ("train", "训练时 torch.compile 单次 loop block"),
     "lr": ("train", "峰值学习率"),
     "weight_decay": ("train", "权重衰减"),
     "warmup_steps": ("train", "warmup 步数"),
@@ -56,6 +57,12 @@ _FIELD_META: dict[str, tuple[str, str]] = {
     "keep_last_k": ("checkpoint", "滚动检查点：只保留最近 k 个"),
     "save_every": ("checkpoint", "每多少步保存一次检查点（<=0 表示只在结束/中断时保存）"),
     "save_config_copy": ("checkpoint", "ckpt 同目录存 config 副本"),
+    "calibration.steps": ("calibration", "校准批次数"),
+    "calibration.lr": ("calibration", "只训 exit head 的学习率"),
+    "calibration.delta": ("calibration", "相对满深度 CE 的容差（nats）"),
+    "calibration.depths": ("calibration", "采样 decode 的深度；空数组 = 自动"),
+    "calibration.batch_size": ("calibration", "校准 batch；0 = 沿用 train.batch_size"),
+    "calibration.compile": ("calibration", "校准阶段是否编译 encode / loop block / decode"),
 }
 
 # TOML 表名 -> 表头上方的中文说明。
@@ -69,7 +76,20 @@ _TABLE_TITLES: dict[str, str] = {
     "adaptive": "自适应深度 / 早退",
     "logging": "日志",
     "checkpoint": "检查点",
+    "calibration": "exit 头校准（slm-calibrate / slm-pipeline）",
 }
+
+
+@dataclass
+class CalibrationConfig:
+    """exit 头校准参数。"""
+
+    steps: int = 300  # 校准批次数
+    lr: float = 1e-3  # 只训 exit head 的 lr
+    delta: float = 0.1  # 相对满深度 CE 的容差（nats）
+    depths: tuple[int, ...] = ()  # decode 深度；空 = 自动
+    batch_size: int = 0  # 0 = 沿用 SLMConfig.batch_size
+    compile: bool = False  # 校准阶段是否 torch.compile 主干前向
 
 
 @dataclass
@@ -110,6 +130,7 @@ class SLMConfig:
     seed: int = 42
     max_grad_norm: float = 1.0
     use_checkpoint: bool = True  # Loop 每步激活重算（省显存）
+    compile: bool = False  # 训练时编译单次 loop block
     lr: float = 3e-4
     weight_decay: float = 0.1
     warmup_steps: int = 1000
@@ -122,6 +143,8 @@ class SLMConfig:
     train_exit_head: bool = False  # False: 冻结 exit 头（留给校准）
     depth_schedule: bool = True  # 每批随机 loop 步数（训练省算力）
     depth_min: int = 4  # 深度调度下限
+    # ---- exit 头校准 ----
+    calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
     # ---- 日志 ----
     log_every: int = 50  # TensorBoard 刷日志步数
     # ---- 检查点 ----
@@ -150,49 +173,45 @@ class SLMConfig:
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> SLMConfig:
-        """从 dict 构造；缺省字段取默认值，未知字段报错。支持一层 TOML 表（如 [train]）。"""
-        hints = get_type_hints(cls)
-        known = {f.name for f in dataclasses.fields(cls)}
-        values: dict[str, Any] = {}
-        unknown: list[str] = []
-
-        def merge(mapping: Mapping[str, Any]) -> None:
-            for key, value in mapping.items():
-                if isinstance(value, dict) and key not in known:
-                    merge(value)
-                elif key in known:
-                    if key in values:
-                        raise ValueError(f"配置项 {key} 重复定义")
-                    values[key] = _coerce(key, value, hints[key])
-                else:
-                    unknown.append(key)
-
-        merge(d)
-        if unknown:
-            raise ValueError(f"未知配置项: {', '.join(sorted(unknown))}")
-        return cls(**values)
+        """从 dict 构造；缺省字段取默认值，未知字段报错。支持 TOML 表（如 [train]、[calibration]）。"""
+        return _build_config(cls, d)
 
     def to_toml(self) -> str:
-        """序列化成带表结构（[model]/[loop]/[moe]/[head]/[train]）的 TOML 文本。"""
+        """序列化成带表结构的 TOML 文本（嵌套 dataclass 会写成子表）。"""
         lines = [
             "# SLM 配置（TOML）。字段与 src/slm/config.py 的 SLMConfig 一一对应。",
             "# 以默认值为模板生成：布尔写 true/false，数组写 [1, 2, 3]；未知字段/类型错误会报错。",
         ]
         table = ""
         seen: set[str] = set()
-        for field in dataclasses.fields(self):
-            name, comment = _FIELD_META.get(field.name, ("train", ""))
-            if name != table:
-                if name in seen:
-                    raise ValueError(f"TOML 表 {name} 的字段不连续，无法生成合法 TOML")
-                seen.add(name)
-                lines.append("")
-                title = _TABLE_TITLES.get(name)
-                if title:
-                    lines.append(f"# {title}")
-                lines.append(f"[{name}]")
-                table = name
-            line = f"{field.name} = {_toml_literal(getattr(self, field.name))}"
+
+        def open_table(name: str) -> None:
+            nonlocal table
+            if name == table:
+                return
+            if name in seen:
+                raise ValueError(f"TOML 表 {name} 的字段不连续，无法生成合法 TOML")
+            seen.add(name)
+            lines.append("")
+            title = _TABLE_TITLES.get(name)
+            if title:
+                lines.append(f"# {title}")
+            lines.append(f"[{name}]")
+            table = name
+
+        for f in dataclasses.fields(self):
+            value = getattr(self, f.name)
+            if dataclasses.is_dataclass(value) and not isinstance(value, type):
+                open_table(f.name)
+                for sub in dataclasses.fields(value):
+                    sub_value = getattr(value, sub.name)
+                    comment = _FIELD_META.get(f"{f.name}.{sub.name}", ("", ""))[1]
+                    line = f"{sub.name} = {_toml_literal(sub_value)}"
+                    lines.append(f"{line}  # {comment}" if comment else line)
+                continue
+            name, comment = _FIELD_META.get(f.name, ("train", ""))
+            open_table(name)
+            line = f"{f.name} = {_toml_literal(value)}"
             lines.append(f"{line}  # {comment}" if comment else line)
         return "\n".join(lines) + "\n"
 
@@ -281,6 +300,34 @@ def _toml_string(s: str) -> str:
             out.append(ch)
     out.append('"')
     return "".join(out)
+
+
+def _build_config(cls: type[Any], d: Mapping[str, Any]) -> Any:
+    """按 dataclass 字段递归构造配置；缺省字段取默认值，未知字段/类型错误报错。"""
+    hints = get_type_hints(cls)
+    known = {f.name for f in dataclasses.fields(cls)}
+    values: dict[str, Any] = {}
+    unknown: list[str] = []
+
+    def merge(mapping: Mapping[str, Any]) -> None:
+        for key, value in mapping.items():
+            if key in known:
+                if key in values:
+                    raise ValueError(f"配置项 {key} 重复定义")
+                hint = hints[key]
+                if isinstance(hint, type) and dataclasses.is_dataclass(hint) and isinstance(value, Mapping):
+                    values[key] = _build_config(hint, value)
+                else:
+                    values[key] = _coerce(key, value, hint)
+            elif isinstance(value, Mapping):
+                merge(value)
+            else:
+                unknown.append(key)
+
+    merge(d)
+    if unknown:
+        raise ValueError(f"未知配置项: {', '.join(sorted(unknown))}")
+    return cls(**values)
 
 
 def _coerce(name: str, value: Any, hint: Any) -> Any:

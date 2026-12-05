@@ -41,11 +41,12 @@ tie_embedding = true  # 输出头与 embedding 共享权重
 
 # 训练超参（优化器 / 学习率 / AMP）
 [train]
-batch_size = 4  # 每步样本数
+batch_size = 1  # 每步样本数
 grad_accum_steps = 4  # 梯度累积步数
 seed = 42  # 随机种子
 max_grad_norm = 1.0  # 梯度裁剪阈值
 use_checkpoint = true  # Loop 每步激活重算（省显存）
+compile = true  # 训练时 torch.compile 单次 loop block
 lr = 3e-4  # 峰值学习率
 weight_decay = 0.1  # 权重衰减
 warmup_steps = 1000  # warmup 步数
@@ -60,6 +61,15 @@ exit_lambda = 1e-3  # 早退正则权重
 train_exit_head = false  # exit 头是否参与训练；False=冻结，留给校准
 depth_schedule = true  # 每批随机 loop 步数（省训练算力）
 depth_min = 4  # 深度调度下限（>=1）
+
+# exit 头校准（slm-calibrate / slm-pipeline）
+[calibration]
+steps = 100  # 校准批次数
+lr = 1e-3  # 只训 exit head 的学习率
+delta = 0.1  # 相对满深度 CE 的容差（nats）
+depths = []  # 采样 decode 的深度；空数组 = 自动
+batch_size = 0  # 校准 batch；0 = 沿用 train.batch_size
+compile = true  # 校准阶段是否编译 encode / loop block / decode
 
 # 日志
 [logging]

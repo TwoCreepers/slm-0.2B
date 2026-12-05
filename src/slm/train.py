@@ -131,7 +131,9 @@ def main():
     ap.add_argument("--batch-size", type=int, default=None)
     ap.add_argument("--save-every", type=int, default=None, help="每多少步保存一次检查点（<=0 关闭周期保存）")
     ap.add_argument("--ckpt", type=str, default=None, help="resume checkpoint 路径")
-    ap.add_argument("--compile", action="store_true")
+    ap.add_argument(
+        "--compile", action="store_true", default=None, help="编译单次 loop block；默认取配置 [train].compile"
+    )
     args = ap.parse_args()
 
     default_config = Path("config/config.toml")
@@ -146,6 +148,7 @@ def main():
         cfg.batch_size = args.batch_size
     if args.save_every is not None:
         cfg.save_every = args.save_every
+    compile_model = args.compile if args.compile is not None else cfg.compile
 
     set_seed(cfg.seed)
     device = "cuda"
@@ -165,7 +168,7 @@ def main():
         start_step = int(data["step"]) + 1
         print(f"从 {args.ckpt} 续炼，起始 step {start_step}")
 
-    if args.compile:
+    if compile_model:
         # 单 block 会在一训练步内被调用多次；max-autotune 的 CUDA Graphs 会覆盖累积梯度，故关掉
         model.loop.compile_block()
 
@@ -181,6 +184,8 @@ def main():
     depth_low = min(max(1, cfg.depth_min), cfg.max_loop) if schedule_depth else cfg.max_loop
     if schedule_depth:
         print(f"深度调度: 每批随机 loop 步数 [{depth_low}, {cfg.max_loop}]")
+    if compile_model:
+        print("torch.compile: 开启（单 loop block）")
 
     def save_at(step: int) -> None:
         nonlocal saved_step
