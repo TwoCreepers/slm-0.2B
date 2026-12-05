@@ -19,6 +19,7 @@ MiniYuanYuan/
 
 # 预处理产物
 data/
+data_old_packed/
 
 # 训练检查点 / 日志
 checkpoints/
