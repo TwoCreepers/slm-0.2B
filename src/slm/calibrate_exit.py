@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -138,6 +140,8 @@ def calibrate(
             loss_sum += float(loss)
             label_hist += torch.bincount(used.cpu(), minlength=max_loop + 1)
 
+        if it % 10 == 0 and torch.cuda.memory_reserved() - torch.cuda.memory_allocated() > 256 << 20:
+            torch.cuda.empty_cache()
         if (it + 1) % log_every == 0 or it == 0:
             print(
                 f"[calibrate] step {it + 1}/{steps}: loss={loss.item():.4f} "
@@ -155,6 +159,8 @@ def calibrate(
 
 
 def main():
+    if sys.platform != "win32":
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     ap = argparse.ArgumentParser(description="校准 exit 头（冻结主干，只训练 exit_head/exit_emb）")
     ap.add_argument("--ckpt", default=None, help="训练 ckpt；省略则用 ckpt_dir 下最新")
     ap.add_argument("--config", default=None, help="配置文件（仅用于定位 ckpt_dir）")

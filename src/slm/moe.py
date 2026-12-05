@@ -17,6 +17,59 @@ def sqrtsoftplus(x: torch.Tensor) -> torch.Tensor:
     return torch.sqrt(F.softplus(x))
 
 
+class _MoEFused(torch.autograd.Function):
+    """MoE 融合前向（Triton）+ 分组反向（PyTorch）。
+
+    前向只跑 Triton kernel（快）；反向按专家分组重算 h/o，避免保存每层
+    (N*topk, m) 的中间张量（16 层循环下约 400MB）。门控权重 sorted_w 也
+    走 autograd，所以 gate 也能拿到梯度。
+    """
+
+    @staticmethod
+    def forward(ctx, x, w_gate, w_up, w_down, offsets, sorted_tok, sorted_w):
+        d = x.shape[1]
+        m = w_gate.shape[2]
+        out = torch.zeros(x.shape[0], d, device=x.device, dtype=torch.float32)
+        moe_fused(x, w_gate, w_up, w_down, out, offsets, sorted_tok, sorted_w, d, m)
+        ctx.save_for_backward(x, w_gate, w_up, w_down, offsets, sorted_tok, sorted_w)
+        return out
+
+    @staticmethod
+    def backward(ctx, dout):
+        x, w_gate, w_up, w_down, offsets, sorted_tok, sorted_w = ctx.saved_tensors
+        E, d, m = w_gate.shape
+        dx = torch.zeros_like(x)
+        dw_gate = torch.zeros_like(w_gate)
+        dw_up = torch.zeros_like(w_up)
+        dw_down = torch.zeros_like(w_down)
+        d_sorted_w = torch.empty_like(sorted_w)
+        bounds = offsets.tolist()  # 一次性同步，避免每个专家都取 offsets[e].item()
+        for e in range(E):
+            start, end = bounds[e], bounds[e + 1]
+            if end <= start:
+                continue
+            tok = sorted_tok[start:end]  # (n,)
+            w_e = sorted_w[start:end]  # (n,)
+            x_e = x[tok]  # (n, d)
+            g = x_e @ w_gate[e]  # (n, m)
+            u = x_e @ w_up[e]
+            sig = torch.sigmoid(g)
+            h = sig * g * u  # silu(g) * u
+            do = dout[tok]  # (n, d)
+            o = h @ w_down[e]  # (n, d)
+            d_sorted_w[start:end] = (do * o).sum(-1)
+            do_w = do * w_e[:, None]  # (n, d)
+            dw_down[e] = h.T @ do_w  # (m, d)
+            dh = do_w @ w_down[e].T  # (n, m)
+            silu_g = sig * g
+            du = dh * silu_g
+            dg = dh * u * (sig * (1 + g * (1 - sig)))  # silu'(g)
+            dw_gate[e] = x_e.T @ dg
+            dw_up[e] = x_e.T @ du
+            dx.index_add_(0, tok, dg @ w_gate[e].T + du @ w_up[e].T)
+        return dx, dw_gate, dw_up, dw_down, None, None, d_sorted_w
+
+
 class MoE(nn.Module):
     e_bias: torch.Tensor
     _acc_counts: torch.Tensor | None
@@ -65,19 +118,15 @@ class MoE(nn.Module):
         counts = torch.bincount(exp_ids, minlength=self.n_experts)
         offsets = torch.cat([torch.zeros(1, device=x.device, dtype=torch.long), counts.cumsum(0)])
 
-        out = torch.zeros(N, d, device=x.device, dtype=torch.float32)
         E = self.n_experts
-        moe_fused(
+        out = _MoEFused.apply(
             flat,
             self.w_gate.view(E, d, self.m_exp),
             self.w_up.view(E, d, self.m_exp),
             self.w_down.view(E, self.m_exp, d),
-            out,
             offsets,
             sorted_tok,
             sorted_w,
-            d,
-            self.m_exp,
         )
 
         sh = F.silu(self.shared_gate(flat)) * self.shared_up(flat)

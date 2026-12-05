@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import random
 import signal
+import sys
 from pathlib import Path
 from types import FrameType, TracebackType
 from typing import Any
@@ -155,6 +157,9 @@ class _InterruptGuard:
 
 
 def main():
+    # Linux 上 expandable_segments 能显著减轻变长 batch 的显存碎片；Windows WDDM 不支持（实测会崩）
+    if sys.platform != "win32":
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     # dynamo 特性（compile 时生效）；eager 下无害
     torch._dynamo.config.compiled_autograd = True
     torch._dynamo.config.capture_scalar_outputs = True
@@ -328,6 +333,10 @@ def main():
                     print(f"{msg} lr={lr:.2e}", flush=True)
 
                 last_step = step  # 本优化步已完整跑完，可安全保存
+                # 变长 batch 下 caching allocator 的空闲块只增不减（碎片，不是泄漏）；
+                # 空闲显存超阈值时主动回收，避免长跑 reserved 爬满导致 OOM。
+                if step % 10 == 0 and torch.cuda.memory_reserved() - torch.cuda.memory_allocated() > 256 << 20:
+                    torch.cuda.empty_cache()
                 if cfg.save_every > 0 and step > 0 and step % cfg.save_every == 0:
                     save_at(step)
     except KeyboardInterrupt:

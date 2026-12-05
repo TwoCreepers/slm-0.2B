@@ -42,14 +42,14 @@ tie_embedding = true  # 输出头与 embedding 共享权重
 
 # 训练超参（优化器 / 学习率 / AMP）
 [train]
-batch_size = 1  # 每步样本数
-max_batch_tokens = 8192  # 单个 micro-batch 的 token 预算；<=0 不限
-grad_accum_steps = 4  # 梯度累积步数
+batch_size = 64  # 每步样本数
+max_batch_tokens = 2048  # 单个 micro-batch 的 token 预算；<=0 不限（6GB 卡上 8192 工作集过大，会 OOM）
+grad_accum_steps = 1  # 梯度累积步数
 seed = 42  # 随机种子
 max_grad_norm = 1.0  # 梯度裁剪阈值
-use_checkpoint = true  # Loop 每步激活重算（省显存）
+use_checkpoint = false  # Loop 每步激活重算（省显存）
 compile = true  # 训练时 torch.compile 单次 loop block
-lr = 3e-4  # 峰值学习率
+lr = 6e-4  # 峰值学习率
 weight_decay = 0.1  # 权重衰减
 warmup_steps = 1000  # warmup 步数
 warmup_start_ratio = 0.1  # warmup 起始学习率系数（相对峰值，非 0 起涨）

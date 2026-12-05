@@ -24,6 +24,32 @@ def silu_attn(q, k, v, a_h, mask):
     return torch.einsum("bhqk,bhkd->bhqd", scores / n_t.view(1, 1, -1, 1), v)
 
 
+def silu_attn_window(q, k, v, a_h, window: int, chunk: int = 1024):
+    """因果滑窗版 silu 注意力：按 query 分块，只算窗口内的 key。
+
+    与 silu_attn(q, k, v, a_h, causal_mask(L, L, window)) 数值等价，
+    但显存从 O(B·H·L²) 降到 O(B·H·chunk·(chunk+window))，长序列下不会构造 LxL 稠密矩阵。
+    """
+    B, H, Lq, _ = q.shape
+    out = torch.empty_like(q)
+    a = a_h.view(1, -1, 1, 1)
+    for start in range(0, Lq, chunk):
+        end = min(start + chunk, Lq)
+        k_start = max(0, start - window + 1)  # 因果：query i 只看 [i-window+1, i]
+        qc = q[:, :, start:end]
+        kc = k[:, :, k_start:end]
+        vc = v[:, :, k_start:end]
+        i_idx = torch.arange(start, end, device=q.device)[:, None]
+        j_idx = torch.arange(k_start, end, device=q.device)[None, :]
+        m = (j_idx <= i_idx) & (i_idx - j_idx < window)
+        scores = torch.einsum("bhqd,bhkd->bhqk", qc, kc)
+        scores = F.silu(scores) * a
+        scores = scores.masked_fill(~m, 0.0)
+        n_t = m.sum(-1, dtype=scores.dtype).clamp(min=1.0)
+        out[:, :, start:end] = torch.einsum("bhqk,bhkd->bhqd", scores / n_t.view(1, 1, -1, 1), vc)
+    return out
+
+
 def causal_mask(Lq, Lk, window=None, device="cpu"):
     j = torch.arange(Lk, device=device)
     i = torch.arange(Lq, device=device)[:, None]
@@ -123,8 +149,10 @@ class SlidingWindowAttention(nn.Module):
             k = rope(k, positions)
         k = k.repeat_interleave(self.n_rep, dim=1)
         v = v.repeat_interleave(self.n_rep, dim=1)
-        mask = causal_mask(L, L, self.window, device=x.device)
-        out = silu_attn(q, k, v, self.qk.a_h, mask)
+        if self.window is None:
+            out = silu_attn(q, k, v, self.qk.a_h, causal_mask(L, L, device=x.device))
+        else:
+            out = silu_attn_window(q, k, v, self.qk.a_h, self.window)
         out = out.transpose(1, 2).reshape(B, L, -1)
         return self.wo(out)
 
