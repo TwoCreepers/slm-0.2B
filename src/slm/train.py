@@ -235,6 +235,10 @@ def main():
         saved_step = step
         print(f"[ckpt] step {step} 已保存到 {Path(cfg.ckpt_dir) / f'ckpt_{step:07d}.pt'}", flush=True)
 
+    accum = max(1, cfg.grad_accum_steps)
+    if accum > 1:
+        print(f"梯度累积: 每 {accum} 个 micro-batch 一次优化步（等效 batch = {cfg.batch_size * accum}）")
+
     interrupted = False
     try:
         with interrupt:
@@ -243,36 +247,8 @@ def main():
                     break
                 loops = sample_depth(cfg, schedule_depth, depth_sampler, depth_low)
                 model.loop.moe._acc_counts = None  # 本步清零
-                idx = np.random.randint(0, n_blocks, cfg.batch_size)
-                tokens = torch.from_numpy(tok[idx]).to(device, dtype=torch.int64, non_blocking=True)
-                mask = torch.from_numpy(msk[idx]).to(device, non_blocking=True)
 
-                B, L = tokens.shape
-                Lp = L // cfg.patch_size
-                patch_mask = mask[:, : Lp * cfg.patch_size].view(B, Lp, cfg.patch_size).any(dim=-1).float()
-
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    if want_exits:
-                        logits, exits = model(tokens, return_exits=True, loop_steps=loops)
-                        loss_exit = compute_exit_loss(exits, patch_mask)
-                    else:
-                        logits = model(tokens, loop_steps=loops)
-                        loss_exit = None
-                    shift = logits[:, :-1].float()
-                    target = tokens[:, 1:]
-                    ce = F.cross_entropy(shift.reshape(-1, cfg.vocab_size), target.reshape(-1), reduction="none")
-                    ce = ce.view(B, -1)
-                    lm_mask = mask[:, 1:]
-                    loss_ce = (ce * lm_mask).sum() / lm_mask.sum().clamp(min=1)
-                    loss = loss_ce if loss_exit is None else loss_ce + cfg.exit_lambda * loss_exit
-
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
-                muon.step()
-                adamw.step()
-                muon.zero_grad()
-                adamw.zero_grad()
-
+                # 学习率按优化步推进（累积的 k 个 micro-batch 共用一个 lr）
                 lr = cfg.lr * lr_schedule(
                     step, cfg.warmup_steps, cfg.max_steps, cfg.min_lr / cfg.lr, cfg.warmup_start_ratio
                 )
@@ -280,25 +256,67 @@ def main():
                     g["lr"] = lr
                 for g in adamw.param_groups:
                     g["lr"] = lr
+                muon.zero_grad()
+                adamw.zero_grad()
 
-                # 负载均衡 bias 动态更新（无 aux loss）
+                loss_sum = torch.zeros((), device=device)
+                ce_sum = torch.zeros((), device=device)
+                exit_sum: torch.Tensor | None = None
+
+                for _ in range(accum):
+                    idx = np.random.randint(0, n_blocks, cfg.batch_size)
+                    tokens = torch.from_numpy(tok[idx]).to(device, dtype=torch.int64, non_blocking=True)
+                    mask = torch.from_numpy(msk[idx]).to(device, non_blocking=True)
+
+                    B, L = tokens.shape
+                    Lp = L // cfg.patch_size
+                    patch_mask = mask[:, : Lp * cfg.patch_size].view(B, Lp, cfg.patch_size).any(dim=-1).float()
+
+                    with torch.autocast("cuda", dtype=torch.bfloat16):
+                        if want_exits:
+                            logits, exits = model(tokens, return_exits=True, loop_steps=loops)
+                            loss_exit = compute_exit_loss(exits, patch_mask)
+                        else:
+                            logits = model(tokens, loop_steps=loops)
+                            loss_exit = None
+                        shift = logits[:, :-1].float()
+                        target = tokens[:, 1:]
+                        ce = F.cross_entropy(shift.reshape(-1, cfg.vocab_size), target.reshape(-1), reduction="none")
+                        ce = ce.view(B, -1)
+                        lm_mask = mask[:, 1:]
+                        loss_ce = (ce * lm_mask).sum() / lm_mask.sum().clamp(min=1)
+                        loss = loss_ce if loss_exit is None else loss_ce + cfg.exit_lambda * loss_exit
+
+                    (loss / accum).backward()
+                    loss_sum += loss.detach()
+                    ce_sum += loss_ce.detach()
+                    if loss_exit is not None:
+                        exit_sum = loss_exit.detach() if exit_sum is None else exit_sum + loss_exit.detach()
+
+                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                muon.step()
+                adamw.step()
+
+                # 负载均衡 bias 动态更新（无 aux loss；counts 已跨 micro-batch 累加）
                 if model.loop.moe._acc_counts is not None:
                     with torch.no_grad():
                         model.loop.moe.update_bias(model.loop.moe._acc_counts)
 
                 if step % cfg.log_every == 0 or step < 3:
-                    writer.add_scalar("loss", loss.item(), step)
-                    writer.add_scalar("loss_ce", loss_ce.item(), step)
+                    avg_loss = (loss_sum / accum).item()
+                    avg_ce = (ce_sum / accum).item()
+                    writer.add_scalar("loss", avg_loss, step)
+                    writer.add_scalar("loss_ce", avg_ce, step)
                     writer.add_scalar("loops", loops, step)
-                    if loss_exit is not None:
-                        writer.add_scalar("loss_exit", loss_exit.item(), step)
                     writer.add_scalar("lr", lr, step)
-                    msg = f"step {step}: loss={loss.item():.4f} ce={loss_ce.item():.4f} loops={loops}"
-                    if loss_exit is not None:
-                        msg += f" exit={loss_exit.item():.4f}"
+                    msg = f"step {step}: loss={avg_loss:.4f} ce={avg_ce:.4f} loops={loops}"
+                    if exit_sum is not None:
+                        avg_exit = (exit_sum / accum).item()
+                        writer.add_scalar("loss_exit", avg_exit, step)
+                        msg += f" exit={avg_exit:.4f}"
                     print(f"{msg} lr={lr:.2e}", flush=True)
 
-                last_step = step  # step 已完整跑完，可安全保存
+                last_step = step  # 本优化步已完整跑完，可安全保存
                 if cfg.save_every > 0 and step > 0 and step % cfg.save_every == 0:
                     save_at(step)
     except KeyboardInterrupt:
