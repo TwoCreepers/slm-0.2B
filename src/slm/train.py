@@ -160,9 +160,6 @@ class _InterruptGuard:
 
 
 def main():
-    # Linux 上 expandable_segments 能显著减轻变长 batch 的显存碎片；Windows WDDM 不支持（实测会崩）
-    if sys.platform != "win32":
-        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     # dynamo 特性（compile 时生效）；eager 下无害
     torch._dynamo.config.compiled_autograd = True
     torch._dynamo.config.capture_scalar_outputs = True
