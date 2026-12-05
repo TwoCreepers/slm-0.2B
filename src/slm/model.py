@@ -28,32 +28,49 @@ class SLM(nn.Module):
         else:
             self.head = nn.Linear(d, cfg.vocab_size, bias=False)
 
-    def encode(self, tokens: torch.Tensor) -> torch.Tensor:
-        """token ids -> 主层输入的 n 条 patch 流 (B, Lp, n, d)。"""
+    def encode_with_ctx(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """token ids -> (patch 流 (B, Lp, n, d), byte 级上下文 (B, L, d))。
+
+        byte_ctx 是前端因果滑窗的输出，位置 i 只依赖 token <= i，解码时作为 skip
+        拼回去，让 patch 内字节也有因果的局部上下文。
+        """
         x = self.embed(tokens.long())  # (B, L, d)
         x = x + self.front_swa(x, self.rope_byte)  # 前端因果滑窗（残差）
+        byte_ctx = x
         for down in self.downs:
             x = down(x)  # 下采样，变长度，无残差
-        # 初始 n 条流 = 复制 patch 表征
         n = self.cfg.mhc_n
-        return x.unsqueeze(2).expand(-1, -1, n, -1)  # (B, L', n, d)
+        return x.unsqueeze(2).expand(-1, -1, n, -1), byte_ctx  # (B, L', n, d), (B, L, d)
 
-    def decode(self, x_flows: torch.Tensor) -> torch.Tensor:
-        """patch 流 -> byte logits（校准/推理可对任意 loop 深度的状态解码）。"""
+    def encode(self, tokens: torch.Tensor) -> torch.Tensor:
+        """token ids -> 主层输入的 n 条 patch 流 (B, Lp, n, d)。"""
+        return self.encode_with_ctx(tokens)[0]
+
+    def decode(self, x_flows: torch.Tensor, byte_ctx: torch.Tensor | None = None) -> torch.Tensor:
+        """patch 流 -> byte logits（校准/推理可对任意 loop 深度的状态解码）。
+
+        关键：patch 级表示右移一个 patch 再上采样。patch g 的表示由 patch g 内全部
+        字节（含未来）汇聚而来，若直接解码 patch g 的字节就会「偷看答案」；右移后
+        patch g 的字节只由 patch g-1 及更早的表示决定，字节级局部上下文由 byte_ctx
+        和后端因果滑窗提供，整条链路严格因果。
+        """
         x = x_flows.mean(dim=2)  # (B, L', d) 汇聚 n 流（后续可改 pre_mix）
+        x = F.pad(x[:, :-1], (0, 0, 1, 0))  # patch g <- patch g-1
         for up in self.ups:
             x = up(x)  # 上采样
+        if byte_ctx is not None:
+            x = x + byte_ctx
         x = x + self.back_swa(x, self.rope_byte)  # 后端因果滑窗（残差）
         return F.linear(x, self.embed.weight) if self.head is None else self.head(x)
 
     def forward(self, tokens, return_exits=False, loop_steps=None):
-        x_flows = self.encode(tokens)
+        x_flows, byte_ctx = self.encode_with_ctx(tokens)
         exits = None
         if return_exits:
             x_flows, exits = self.loop(x_flows, return_exits=True, steps=loop_steps)
         else:
             x_flows = self.loop(x_flows, steps=loop_steps)
-        logits = self.decode(x_flows)
+        logits = self.decode(x_flows, byte_ctx)
         if return_exits:
             return logits, exits
         return logits

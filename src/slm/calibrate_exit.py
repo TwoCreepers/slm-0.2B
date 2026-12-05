@@ -85,12 +85,12 @@ def calibrate(
     max_loop = cfg.max_loop
     amp_device = "cuda" if device.startswith("cuda") else "cpu"
     if compile_model:
-        encode = torch.compile(model.encode, mode="max-autotune-no-cudagraphs")
+        encode = torch.compile(model.encode_with_ctx, mode="max-autotune-no-cudagraphs")
         decode = torch.compile(model.decode, mode="max-autotune-no-cudagraphs")
         model.loop.compile_block()
         print("[calibrate] 已编译 encode / loop block / decode", flush=True)
     else:
-        encode = model.encode
+        encode = model.encode_with_ctx
         decode = model.decode
     label_hist = torch.zeros(max_loop + 1, dtype=torch.long)
     label_sum = 0.0
@@ -107,12 +107,12 @@ def calibrate(
         valid = mask[:, : lp * patch_size].view(b, lp, patch_size).any(dim=-1).float()
 
         with torch.no_grad(), torch.autocast(amp_device, dtype=torch.bfloat16):
-            x_flows = encode(tokens)
+            x_flows, byte_ctx = encode(tokens)
             _, states, feats, _ = model.loop(x_flows, collect_states=True)
-            ce_full = patch_ce(decode(states[max_loop - 1]), tokens, patch_size)
+            ce_full = patch_ce(decode(states[max_loop - 1], byte_ctx), tokens, patch_size)
             labels = torch.full((b, lp), max_loop, dtype=torch.long, device=device)
             for d in depths:
-                ce_d = patch_ce(decode(states[d - 1]), tokens, patch_size)
+                ce_d = patch_ce(decode(states[d - 1], byte_ctx), tokens, patch_size)
                 ok = ce_d <= ce_full + delta
                 labels = torch.where(ok, torch.minimum(labels, torch.full_like(labels, d)), labels)
             labels = labels.clamp_min(min_loop)
