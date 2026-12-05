@@ -44,6 +44,7 @@ class SLMConfig:
     grad_accum_steps: int = 1
     seed: int = 42
     max_grad_norm: float = 1.0
+    use_checkpoint: bool = True         # Loop 每步激活重算（省显存）
     exit_lambda: float = 1e-3
     log_every: int = 50              # TensorBoard 刷日志步数
     lr: float = 3e-4

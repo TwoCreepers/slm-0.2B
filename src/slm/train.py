@@ -106,6 +106,7 @@ def main():
     n_blocks = meta["n_blocks"]
 
     model = SLM(cfg).to(device)
+    model.loop.moe._acc_counts = None
     muon, adamw = build_optimizers(model, cfg)
     start_step = 0
     if args.ckpt:
@@ -121,6 +122,7 @@ def main():
     writer = SummaryWriter(log_dir=str(Path(cfg.ckpt_dir) / "tb"))
 
     for step in range(start_step, cfg.max_steps):
+        model.loop.moe._acc_counts = None  # 本步清零
         idx = np.random.randint(0, n_blocks, cfg.batch_size)
         tokens = torch.from_numpy(tok[idx].astype(np.int64)).to(device)
         mask = torch.from_numpy(msk[idx]).to(device)
@@ -152,6 +154,11 @@ def main():
             g["lr"] = lr
         for g in adamw.param_groups:
             g["lr"] = lr
+
+        # 负载均衡 bias 动态更新（无 aux loss）
+        if model.loop.moe._acc_counts is not None:
+            with torch.no_grad():
+                model.loop.moe.update_bias(model.loop.moe._acc_counts)
 
         if step % cfg.log_every == 0 or step < 3:
             writer.add_scalar("loss", loss.item(), step)
