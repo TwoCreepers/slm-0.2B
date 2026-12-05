@@ -60,8 +60,16 @@ def causal_mask(Lq, Lk, window=None, device="cpu"):
 
 
 def group_mask(Lq, Lk, factor, device="cpu"):
-    """分组 mask：mask[i,j] = (j//factor == i)。"""
+    """分组 mask（下采样）：mask[i,j] = (j//factor == i)。每行 factor 个 key。"""
     return torch.arange(Lq, device=device)[:, None] == (torch.arange(Lk, device=device) // factor)[None, :]
+
+
+def group_mask_expand(Lq, Lk, factor, device="cpu"):
+    """分组 mask（上采样）：mask[i,j] = (i//factor == j)。每行恰 1 个 key。
+
+    与下采样方向相反：factor 个相邻 query 共享同一个 key。
+    """
+    return (torch.arange(Lq, device=device) // factor)[:, None] == torch.arange(Lk, device=device)[None, :]
 
 
 class QKVNormParams(nn.Module):
@@ -228,7 +236,7 @@ class UpsampleAttention(nn.Module):
         k = self.qk.norm_k(k)
         k = k.repeat_interleave(self.n_rep, dim=1)
         v = v.repeat_interleave(self.n_rep, dim=1)
-        mask = group_mask(G * f, G, f, device=x.device)
+        mask = group_mask_expand(G * f, G, f, device=x.device)
         out = silu_attn(q, k, v, self.qk.a_h, mask)
         out = out.transpose(1, 2).reshape(B, G * f, d)
         return self.wo(out)

@@ -307,7 +307,7 @@ def main():
                     if loss_exit is not None:
                         exit_sum = loss_exit.float().detach() if exit_sum is None else exit_sum + loss_exit.float().detach()
 
-                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
                 muon.step()
                 adamw.step()
 
@@ -323,7 +323,8 @@ def main():
                     writer.add_scalar("loss_ce", avg_ce, step)
                     writer.add_scalar("loops", loops, step)
                     writer.add_scalar("lr", lr, step)
-                    msg = f"step {step}: loss={avg_loss:.4f} ce={avg_ce:.4f} loops={loops}"
+                    writer.add_scalar("grad_norm", float(grad_norm), step)
+                    msg = f"step {step}: loss={avg_loss:.4f} ce={avg_ce:.4f} loops={loops} gnorm={float(grad_norm):.2f}"
                     if exit_sum is not None:
                         avg_exit = (exit_sum / accum).item()
                         writer.add_scalar("loss_exit", avg_exit, step)
