@@ -42,9 +42,11 @@ _FIELD_META: dict[str, tuple[str, str]] = {
     "use_checkpoint": ("训练", "Loop 每步激活重算（省显存）"),
     "exit_lambda": ("训练", "早退正则权重"),
     "log_every": ("训练", "TensorBoard 刷日志步数"),
+    "probe_every": ("训练", "每隔多少步打印一次平均 loop 次数（<=0 关闭）"),
     "lr": ("训练", "峰值学习率"),
     "weight_decay": ("训练", "权重衰减"),
     "warmup_steps": ("训练", "warmup 步数"),
+    "warmup_start_ratio": ("训练", "warmup 起始学习率系数（相对峰值，非 0 起涨）"),
     "max_steps": ("训练", "总训练步数"),
     "min_lr": ("训练", "余弦退火终点学习率"),
     "amp_dtype": ("训练", "混合精度类型（bf16，无需 grad scaler）"),
@@ -95,11 +97,13 @@ class SLMConfig:
     use_checkpoint: bool = True  # Loop 每步激活重算（省显存）
     exit_lambda: float = 1e-3
     log_every: int = 50  # TensorBoard 刷日志步数
+    probe_every: int = 50  # 每隔多少步打印平均 loop 次数（<=0 关闭）
     lr: float = 3e-4
     weight_decay: float = 0.1
     warmup_steps: int = 1000
+    warmup_start_ratio: float = 0.1  # warmup 起始 lr 系数（相对峰值）
     max_steps: int = 100000
-    min_lr: float = 0.0
+    min_lr: float = 1e-7
     amp_dtype: str = "bfloat16"  # bf16，无需 grad scaler
     ckpt_dir: str = "checkpoints"
     keep_last_k: int = 3  # 滚动检查点，只留最近 k 个
@@ -195,12 +199,42 @@ def _toml_literal(value: Any) -> str:
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
-        return repr(value)
+        return _toml_float(value)
     if isinstance(value, str):
         return _toml_string(value)
     if isinstance(value, (list, tuple)):
         return "[" + ", ".join(_toml_literal(v) for v in value) + "]"
     raise TypeError(f"无法写入 TOML 的类型: {type(value).__name__}")
+
+
+def _toml_float(value: float) -> str:
+    """浮点写 TOML：小数量级用 e 表示法（3e-4 而不是 0.0003），确保解析回 float。"""
+    if value != value:
+        return "nan"
+    if value == float("inf"):
+        return "inf"
+    if value == float("-inf"):
+        return "-inf"
+    if value == 0:
+        return "0.0"
+    text = repr(value)
+    if "e" in text or "E" in text:
+        mantissa, exponent = text.lower().split("e")
+        return f"{mantissa}e{int(exponent)}"
+    sign = "-" if text.startswith("-") else ""
+    body = text.lstrip("-")
+    if abs(value) < 1e-2 and "." in body:
+        integer, fraction = body.split(".")
+        fraction = fraction.rstrip("0")
+        if integer == "0":
+            zeros = len(fraction) - len(fraction.lstrip("0"))
+            digits = fraction.lstrip("0")
+            exponent = -(zeros + 1)
+        else:
+            digits = (integer + fraction).lstrip("0")
+            exponent = len(integer) - 1
+        return f"{sign}{digits}e{exponent}"
+    return sign + body
 
 
 def _toml_string(s: str) -> str:

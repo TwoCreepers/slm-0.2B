@@ -40,9 +40,24 @@ def compute_exit_loss(exits, patch_mask):
     return (cost * patch_mask).sum() / patch_mask.sum().clamp(min=1)
 
 
-def lr_schedule(step, warmup, max_steps, min_lr_ratio):
+def expected_loop_count(exits, patch_mask):
+    """按早退概率估计当前 batch 的平均 loop 次数（token 期望，patch mask 加权；未退出按 max_loop 计）。"""
+    base = exits[0].float()
+    stay = torch.ones_like(base)
+    cost = torch.zeros_like(base)
+    for t, e in enumerate(exits):
+        p = torch.sigmoid(e.float())
+        cost = cost + (t + 1) * stay * p
+        stay = stay * (1 - p)
+    cost = cost + len(exits) * stay
+    return (cost * patch_mask).sum() / patch_mask.sum().clamp(min=1)
+
+
+def lr_schedule(step, warmup, max_steps, min_lr_ratio, warmup_start_ratio=0.0):
     if step < warmup:
-        return step / max(1, warmup)
+        # 从 warmup_start_ratio 线性涨到 1.0，而不是从 0 起涨
+        progress = step / max(1, warmup)
+        return warmup_start_ratio + (1.0 - warmup_start_ratio) * progress
     p = min(1.0, (step - warmup) / max(1, max_steps - warmup))
     return min_lr_ratio + 0.5 * (1 + math.cos(math.pi * p)) * (1 - min_lr_ratio)
 
@@ -129,6 +144,7 @@ def main():
     ap.add_argument("--max-steps", type=int, default=None)
     ap.add_argument("--batch-size", type=int, default=None)
     ap.add_argument("--save-every", type=int, default=None, help="每多少步保存一次检查点（<=0 关闭周期保存）")
+    ap.add_argument("--probe-every", type=int, default=None, help="每隔多少步打印平均 loop 次数（<=0 关闭）")
     ap.add_argument("--ckpt", type=str, default=None, help="resume checkpoint 路径")
     ap.add_argument("--compile", action="store_true")
     args = ap.parse_args()
@@ -145,6 +161,8 @@ def main():
         cfg.batch_size = args.batch_size
     if args.save_every is not None:
         cfg.save_every = args.save_every
+    if args.probe_every is not None:
+        cfg.probe_every = args.probe_every
 
     set_seed(cfg.seed)
     device = "cuda"
@@ -212,7 +230,9 @@ def main():
                 muon.zero_grad()
                 adamw.zero_grad()
 
-                lr = cfg.lr * lr_schedule(step, cfg.warmup_steps, cfg.max_steps, cfg.min_lr / cfg.lr)
+                lr = cfg.lr * lr_schedule(
+                    step, cfg.warmup_steps, cfg.max_steps, cfg.min_lr / cfg.lr, cfg.warmup_start_ratio
+                )
                 for g in muon.param_groups:
                     g["lr"] = lr
                 for g in adamw.param_groups:
@@ -233,6 +253,16 @@ def main():
                         f"exit={loss_exit.item():.4f} lr={lr:.2e}",
                         flush=True,
                     )
+
+                # 小探针：当前 batch 的平均 loop 次数（早退期望）
+                if cfg.probe_every > 0 and step % cfg.probe_every == 0:
+                    with torch.no_grad():
+                        avg_loop = float(expected_loop_count(exits, patch_mask))
+                    print(
+                        f"[probe] step {step}: 平均 loop 次数 = {avg_loop:.3f}（max_loop={cfg.max_loop}）",
+                        flush=True,
+                    )
+                    writer.add_scalar("probe/avg_loop", avg_loop, step)
 
                 last_step = step  # step 已完整跑完，可安全保存
                 if cfg.save_every > 0 and step > 0 and step % cfg.save_every == 0:
