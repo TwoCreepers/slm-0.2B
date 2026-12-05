@@ -24,3 +24,6 @@ data_old_packed/
 # 训练检查点 / 日志
 checkpoints/
 *.jsonl
+# 探针输出
+scripts/*.log
+scripts/*.json
