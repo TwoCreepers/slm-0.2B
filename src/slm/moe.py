@@ -38,35 +38,48 @@ class _MoEFused(torch.autograd.Function):
     def backward(ctx, dout):
         x, w_gate, w_up, w_down, offsets, sorted_tok, sorted_w = ctx.saved_tensors
         E, d, m = w_gate.shape
+        counts = offsets[1:] - offsets[:-1]  # (E,)
+        max_n = int(counts.max()) if counts.numel() else 0
+        if max_n == 0:
+            z = torch.zeros_like
+            return z(x), z(w_gate), z(w_up), z(w_down), None, None, z(sorted_w)
+
+        # 把各专家的 token 放进 (E, max_n, ·) 的 padding 槽位，一次 bmm 处理全部专家，
+        # 避免 128 次 Python 循环。padding 槽位的 X/W/DO 为 0，梯度贡献天然为 0。
+        k = sorted_tok.numel()
+        rows = torch.arange(k, device=x.device)
+        expert = torch.repeat_interleave(torch.arange(E, device=x.device), counts)  # (k,)
+        pos = rows - offsets[:-1].repeat_interleave(counts)  # 行在专家内的位置
+        flat_idx = expert * max_n + pos
+
+        X = torch.zeros(E * max_n, d, device=x.device, dtype=x.dtype)
+        X.index_copy_(0, flat_idx, x[sorted_tok])
+        W = torch.zeros(E * max_n, device=x.device, dtype=sorted_w.dtype)
+        W.index_copy_(0, flat_idx, sorted_w)
+        DO = torch.zeros(E * max_n, d, device=x.device, dtype=x.dtype)
+        DO.index_copy_(0, flat_idx, dout[sorted_tok])
+        X = X.view(E, max_n, d)
+        W = W.view(E, max_n)
+        DO = DO.view(E, max_n, d)
+
+        g = torch.bmm(X, w_gate)  # (E, max_n, m)
+        u = torch.bmm(X, w_up)
+        sig = torch.sigmoid(g)
+        h = sig * g * u  # silu(g) * u
+        o = torch.bmm(h, w_down)  # (E, max_n, d)
+        d_sorted_w = (DO * o).sum(-1).reshape(-1)[flat_idx]
+
+        do_w = DO * W.unsqueeze(-1)
+        dw_down = torch.bmm(h.transpose(1, 2), do_w)  # (E, m, d)
+        dh = torch.bmm(DO, w_down.transpose(1, 2)) * W.unsqueeze(-1)  # (E, max_n, m)
+        du = dh * (sig * g)
+        dg = dh * u * (sig * (1 + g * (1 - sig)))  # silu'(g)
+        dw_gate = torch.bmm(X.transpose(1, 2), dg)  # (E, d, m)
+        dw_up = torch.bmm(X.transpose(1, 2), du)
+        dx_local = torch.bmm(dg, w_gate.transpose(1, 2)) + torch.bmm(du, w_up.transpose(1, 2))
+
         dx = torch.zeros_like(x)
-        dw_gate = torch.zeros_like(w_gate)
-        dw_up = torch.zeros_like(w_up)
-        dw_down = torch.zeros_like(w_down)
-        d_sorted_w = torch.empty_like(sorted_w)
-        bounds = offsets.tolist()  # 一次性同步，避免每个专家都取 offsets[e].item()
-        for e in range(E):
-            start, end = bounds[e], bounds[e + 1]
-            if end <= start:
-                continue
-            tok = sorted_tok[start:end]  # (n,)
-            w_e = sorted_w[start:end]  # (n,)
-            x_e = x[tok]  # (n, d)
-            g = x_e @ w_gate[e]  # (n, m)
-            u = x_e @ w_up[e]
-            sig = torch.sigmoid(g)
-            h = sig * g * u  # silu(g) * u
-            do = dout[tok]  # (n, d)
-            o = h @ w_down[e]  # (n, d)
-            d_sorted_w[start:end] = (do * o).sum(-1)
-            do_w = do * w_e[:, None]  # (n, d)
-            dw_down[e] = h.T @ do_w  # (m, d)
-            dh = do_w @ w_down[e].T  # (n, m)
-            silu_g = sig * g
-            du = dh * silu_g
-            dg = dh * u * (sig * (1 + g * (1 - sig)))  # silu'(g)
-            dw_gate[e] = x_e.T @ dg
-            dw_up[e] = x_e.T @ du
-            dx.index_add_(0, tok, dg @ w_gate[e].T + du @ w_up[e].T)
+        dx.index_add_(0, sorted_tok, dx_local.reshape(-1, d)[flat_idx])
         return dx, dw_gate, dw_up, dw_down, None, None, d_sorted_w
 
 

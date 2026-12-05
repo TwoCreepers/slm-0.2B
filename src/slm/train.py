@@ -93,7 +93,10 @@ def build_optimizers(model, cfg):
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if p.dim() == 2 and not name.startswith("embed") and "exit_head" not in name:
+        # MoE 专家权重按专家拼接成 (E*d, m) 大矩阵：Muon 的整体正交化既不符合
+        # 逐专家语义，NS 迭代也吃算力，故交给 AdamW。
+        is_moe_expert = name.startswith("loop.moe.w_")
+        if p.dim() == 2 and not name.startswith("embed") and "exit_head" not in name and not is_moe_expert:
             muon_p.append(p)
         else:
             adamw_p.append(p)
