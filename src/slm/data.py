@@ -1,17 +1,19 @@
-"""字节级语料预处理：jsonl(.xz) -> 定长 uint16 token bin + uint8 loss-mask bin（mmap 读取）。
+"""字节级语料预处理：jsonl(.xz) -> 变长样本（tokens/mask 扁平存储 + offsets.npy）。
 
-词表：256 字节 + 3 特殊 token（BOS=256, EOS=257, PAD=258），共 259。
-每个 jsonl 行 = 一个多轮对话 {id, turns:[{role,text}]}。
-每个 turn 编码：[BOS] text_utf8 [EOS]。
+每个 turn 编码为 [BOS] text [EOS]，并补齐 PAD 到 align（默认 16 = patch_size）的倍数，
+保证 turn 边界永远落在 patch 边界上（训练与推理一致：推理时没有多余 token，只能 pad）。
+每条对话最多一条样本；超出 max_len 时直接丢弃该 turn 及所有后续 turn，不再跨对话打包。
 
 loss-mask 规则（标准 SFT，只在 assistant 上算 loss）：
   - assistant turn：text 字节 = 1，结尾 EOS = 1（学会停止），BOS = 0；
   - user turn：全部 = 0；
-  - PAD = 0。
+  - PAD（turn 补齐 / 批内补齐）= 0。
 
-流式：逐 token 填入 max_len 块（默认 8192 = 16 的倍数，patch 对齐），块满即写盘；
-最后不足一块 token 填 PAD、mask 填 0。
-输出 train.bin（uint16 [N, max_len]）+ loss_mask.bin（uint8 [N, max_len]）+ meta.json。
+输出：
+  tokens.bin   uint16 扁平拼接的 token
+  loss_mask.bin uint8 同样长度的 mask
+  offsets.npy  int64 [n_samples+1]，第 i 条样本是 tokens[offsets[i]:offsets[i+1]]
+  meta.json
 """
 
 from __future__ import annotations
@@ -64,8 +66,63 @@ def encode_turn(role: str, text: str) -> tuple[np.ndarray, np.ndarray]:
     return tokens, mask
 
 
-def preprocess(input_dir, output_dir, max_len: int = 8192) -> dict:
-    assert max_len % PATCH_SIZE == 0, f"max_len 必须能被 patch_size={PATCH_SIZE} 整除"
+def iter_dialog_samples(turns, align: int, max_len: int):
+    """一条对话最多产出一条样本；放不下时丢弃该 turn 及所有后续 turn，不另开新样本。
+
+    若放不下的是 assistant turn，则连带把它前面的 user turn 也丢弃（避免留下没有回复的提问）。
+    yield (tokens, mask, padded, truncated, dropped_turns, dropped_tokens)。
+    """
+    chunks: list[tuple[str, np.ndarray, np.ndarray, int, int]] = []
+    size = 0
+    padded = 0
+    truncated = 0
+    dropped_turns = 0
+    dropped_tokens = 0
+    stopped = False
+
+    for role, text in turns:
+        toks, msk = encode_turn(role, text)
+        pad = (-toks.size) % align
+        if pad:
+            toks = np.concatenate([toks, np.full(pad, PAD, dtype=np.uint16)])
+            msk = np.concatenate([msk, np.zeros(pad, dtype=np.uint8)])
+        trunc = 0
+        if toks.size > max_len:
+            trunc = int(toks.size - max_len)
+            toks = toks[:max_len]
+            msk = msk[:max_len]
+        if stopped or (size and size + toks.size > max_len):
+            if not stopped and role == "assistant" and chunks and chunks[-1][0] == "user":
+                _, utoks, _, upad, utrunc = chunks.pop()
+                size -= int(utoks.size)
+                padded -= upad
+                truncated -= utrunc
+                dropped_turns += 1
+                dropped_tokens += int(utoks.size)
+            stopped = True
+            dropped_turns += 1
+            dropped_tokens += int(toks.size)
+            continue
+        chunks.append((role, toks, msk, pad, trunc))
+        size += int(toks.size)
+        padded += pad
+        truncated += trunc
+    if chunks:
+        yield (
+            np.concatenate([c[1] for c in chunks]),
+            np.concatenate([c[2] for c in chunks]),
+            padded,
+            truncated,
+            dropped_turns,
+            dropped_tokens,
+        )
+    elif dropped_turns:
+        yield np.empty(0, dtype=np.uint16), np.empty(0, dtype=np.uint8), 0, 0, dropped_turns, dropped_tokens
+
+
+def preprocess(input_dir, output_dir, max_len: int = 8192, align: int = 16) -> dict:
+    assert align > 0 and align % PATCH_SIZE == 0, f"align 必须是 {PATCH_SIZE} 的倍数"
+    assert max_len % align == 0, f"max_len 必须是 align={align} 的倍数"
     input_dir = Path(input_dir)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -74,51 +131,41 @@ def preprocess(input_dir, output_dir, max_len: int = 8192) -> dict:
     if not files:
         raise FileNotFoundError(f"{input_dir} 下没有 .jsonl / .jsonl.xz")
 
-    out_tok = output_dir / "train.bin"
+    out_tok = output_dir / "tokens.bin"
     out_msk = output_dir / "loss_mask.bin"
-    n_tokens = n_assistant = n_dialogs = n_turns = n_blocks = 0
-
-    tok_block = np.empty(max_len, dtype=np.uint16)
-    msk_block = np.zeros(max_len, dtype=np.uint8)
-    pos = 0
+    out_off = output_dir / "offsets.npy"
+    n_dialogs = n_turns = n_samples = n_tokens = n_assistant = 0
+    padded_tokens = truncated_tokens = dropped_turns = dropped_tokens = 0
+    assistant_first = 0
+    offsets: list[int] = [0]
 
     with open(out_tok, "wb") as ft, open(out_msk, "wb") as fm:
-
-        def emit_full():
-            nonlocal pos, n_blocks
-            ft.write(tok_block.tobytes())
-            fm.write(msk_block.tobytes())
-            n_blocks += 1
-            pos = 0
-
         for fp in files:
             for turns in iter_dialog_turns(fp):
                 n_dialogs += 1
                 n_turns += len(turns)
-                for role, text in turns:
-                    toks, msk = encode_turn(role, text)
-                    n_tokens += int(toks.size)
-                    n_assistant += int(msk.sum())
-                    c = 0
-                    while c < toks.size:
-                        take = min(max_len - pos, toks.size - c)
-                        tok_block[pos : pos + take] = toks[c : c + take]
-                        msk_block[pos : pos + take] = msk[c : c + take]
-                        pos += take
-                        c += take
-                        if pos == max_len:
-                            emit_full()
+                if turns[0][0] == "assistant":
+                    assistant_first += 1
+                for toks, msk, padded, truncated, drop_t, drop_tok in iter_dialog_samples(turns, align, max_len):
+                    if toks.size:
+                        ft.write(toks.tobytes())
+                        fm.write(msk.tobytes())
+                        offsets.append(offsets[-1] + int(toks.size))
+                        n_samples += 1
+                        n_tokens += int(toks.size)
+                        n_assistant += int(msk.sum())
+                    padded_tokens += padded
+                    truncated_tokens += truncated
+                    dropped_turns += drop_t
+                    dropped_tokens += drop_tok
 
-        padded_tokens = 0
-        if pos > 0:
-            padded_tokens = max_len - pos
-            tok_block[pos:] = PAD
-            msk_block[pos:] = 0  # PAD 不算 loss
-            emit_full()
-
+    np.save(out_off, np.asarray(offsets, dtype=np.int64))
     meta = {
-        "n_blocks": n_blocks,
+        "layout": "samples",
+        "n_samples": n_samples,
+        "n_tokens": n_tokens,
         "max_len": max_len,
+        "align": align,
         "patch_size": PATCH_SIZE,
         "vocab_size": VOCAB_SIZE,
         "bos": BOS,
@@ -129,34 +176,106 @@ def preprocess(input_dir, output_dir, max_len: int = 8192) -> dict:
         "loss_mask_rule": "assistant text bytes + assistant EOS = 1; user/BOS/PAD = 0",
         "n_dialogs": n_dialogs,
         "n_turns": n_turns,
-        "n_tokens": n_tokens,
         "n_assistant_tokens": n_assistant,
         "assistant_ratio": round(n_assistant / n_tokens, 4) if n_tokens else 0.0,
         "padded_tokens": padded_tokens,
-        "tok_bytes": n_blocks * max_len * 2,
-        "mask_bytes": n_blocks * max_len,
+        "truncated_tokens": truncated_tokens,
+        "dropped_turns": dropped_turns,
+        "dropped_tokens": dropped_tokens,
+        "assistant_first": assistant_first,
         "files": [p.name for p in files],
     }
     (output_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     return meta
 
 
-def load_blocks(output_dir):
-    """mmap 读取，返回 (tokens memmap, mask memmap, meta)。"""
-    meta = json.loads((Path(output_dir) / "meta.json").read_text(encoding="utf-8"))
-    shape = (meta["n_blocks"], meta["max_len"])
-    tok = np.memmap(str(Path(output_dir) / "train.bin"), dtype=np.uint16, mode="r", shape=shape)
-    msk = np.memmap(str(Path(output_dir) / "loss_mask.bin"), dtype=np.uint8, mode="r", shape=shape)
-    return tok, msk, meta
+def load_samples(output_dir):
+    """读取扁平样本，返回 (tokens memmap, mask memmap, offsets, meta)。"""
+    output_dir = Path(output_dir)
+    meta = json.loads((output_dir / "meta.json").read_text(encoding="utf-8"))
+    if meta.get("layout") != "samples":
+        raise ValueError(f"{output_dir} 是旧的打包格式，请用 python -m slm.data 重新预处理")
+    offsets = np.load(output_dir / "offsets.npy")
+    n_tokens = int(offsets[-1])
+    tok = np.memmap(str(output_dir / "tokens.bin"), dtype=np.uint16, mode="r", shape=(n_tokens,))
+    msk = np.memmap(str(output_dir / "loss_mask.bin"), dtype=np.uint8, mode="r", shape=(n_tokens,))
+    return tok, msk, offsets, meta
+
+
+class SampleBatcher:
+    """按长度分组 + token 预算构造变长 batch（批次内右补 PAD 到 align 的倍数）。"""
+
+    def __init__(self, tok, msk, offsets, batch_size=1, max_tokens=8192, align=16, seed=0):
+        self.tok = tok
+        self.msk = msk
+        self.offsets = offsets
+        self.lengths = np.diff(offsets).astype(np.int64)
+        self.batch_size = max(1, batch_size)
+        self.max_tokens = max(0, max_tokens)
+        self.align = max(1, align)
+        self.rng = np.random.default_rng(seed)
+        self._it = None
+        if len(self.lengths) == 0:
+            raise ValueError("数据集为空")
+
+    def _epoch(self):
+        n = len(self.lengths)
+        order = self.rng.permutation(n)
+        batch: list[int] = []
+        used = 0
+        for start in range(0, n, 4096):
+            part = order[start : start + 4096]
+            part = part[np.argsort(self.lengths[part], kind="stable")]  # 长度接近的样本放一起，减少 padding
+            for i in part:
+                length = int(self.lengths[int(i)])
+                if batch and (len(batch) >= self.batch_size or (self.max_tokens and used + length > self.max_tokens)):
+                    yield batch
+                    batch, used = [], 0
+                batch.append(int(i))
+                used += length
+        if batch:
+            yield batch
+
+    def next_batch(self) -> list[int]:
+        if self._it is None:
+            self._it = self._epoch()
+        try:
+            return next(self._it)
+        except StopIteration:
+            self._it = self._epoch()
+            return next(self._it)
+
+    def collate(self, indices: list[int]) -> tuple[np.ndarray, np.ndarray]:
+        lengths = [int(self.lengths[i]) for i in indices]
+        max_len = max(lengths)
+        max_len = (max_len + self.align - 1) // self.align * self.align
+        tok = np.full((len(indices), max_len), PAD, dtype=np.uint16)
+        msk = np.zeros((len(indices), max_len), dtype=np.uint8)
+        for row, i in enumerate(indices):
+            start = int(self.offsets[i])
+            end = int(self.offsets[i + 1])
+            n = end - start
+            tok[row, :n] = self.tok[start:end]
+            msk[row, :n] = self.msk[start:end]
+        return tok, msk
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--input", required=True)
-    ap.add_argument("--output", default="data")
-    ap.add_argument("--max-len", type=int, default=8192)
+    ap.add_argument("--output", default=None, help="默认取配置 [data].data_dir")
+    ap.add_argument("--config", default=None, help="配置文件；读取 max_len / align / data_dir")
+    ap.add_argument("--max-len", type=int, default=None)
+    ap.add_argument("--align", type=int, default=None)
     args = ap.parse_args()
-    meta = preprocess(args.input, args.output, args.max_len)
+
+    from .config import SLMConfig
+
+    cfg = SLMConfig.load(args.config) if args.config else None
+    output = args.output or (cfg.data_dir if cfg else "data")
+    max_len = args.max_len or (cfg.max_len if cfg else 8192)
+    align = args.align if args.align is not None else (cfg.align if cfg else 16)
+    meta = preprocess(args.input, output, max_len, align)
     print(json.dumps(meta, ensure_ascii=False, indent=2))
 
 

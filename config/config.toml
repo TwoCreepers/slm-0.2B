@@ -5,6 +5,7 @@
 [data]
 vocab_size = 259  # 256 字节 + BOS/EOS/PAD，共 259
 max_len = 8192  # byte 长度，需为 16 的倍数（patch 对齐）
+align = 16  # 每个 turn 补齐到 16 的倍数（patch 对齐）
 data_dir = "data"  # tokenized 数据目录
 
 # 模型结构（维度 / 滑窗 / 下上采样）
@@ -42,6 +43,7 @@ tie_embedding = true  # 输出头与 embedding 共享权重
 # 训练超参（优化器 / 学习率 / AMP）
 [train]
 batch_size = 1  # 每步样本数
+max_batch_tokens = 8192  # 单个 micro-batch 的 token 预算；<=0 不限
 grad_accum_steps = 4  # 梯度累积步数
 seed = 42  # 随机种子
 max_grad_norm = 1.0  # 梯度裁剪阈值
@@ -65,7 +67,7 @@ depth_weights = ""  # 深度采样权重，如 "8:1, 12:2, 16:4"；空 = 均匀
 
 # exit 头校准（slm-calibrate / slm-pipeline）
 [calibration]
-steps = 100  # 校准批次数
+steps = 1000  # 校准批次数
 lr = 1e-3  # 只训 exit head 的学习率
 delta = 0.1  # 相对满深度 CE 的容差（nats）
 depths = []  # 采样 decode 的深度；空数组 = 自动

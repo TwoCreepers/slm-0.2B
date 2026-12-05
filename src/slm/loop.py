@@ -34,7 +34,7 @@ class LoopBlock(nn.Module):
 
     def compile_block(self, mode: str = "max-autotune-no-cudagraphs") -> None:
         """只编译单次循环：循环控制留在 Python 层，这样步数可以动态变（早退/深度调度）。"""
-        object.__setattr__(self, "_compiled_block", torch.compile(self._block_fn, mode=mode))
+        object.__setattr__(self, "_compiled_block", torch.compile(self._block_fn, mode=mode, dynamic=True))
 
     def _block_fn(self, z, g_attn):
         """attention + moe 子层（checkpoint 重算目标）。返回 (z, 残差前特征 f)。"""

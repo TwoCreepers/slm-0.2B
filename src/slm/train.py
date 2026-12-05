@@ -16,7 +16,7 @@ import torch.nn.functional as F
 from torch.utils.tensorboard import SummaryWriter
 
 from .config import SLMConfig
-from .data import load_blocks
+from .data import SampleBatcher, load_samples
 from .model import SLM
 
 
@@ -191,8 +191,17 @@ def main():
     set_seed(cfg.seed)
     device = "cuda"
 
-    tok, msk, meta = load_blocks(cfg.data_dir)
-    n_blocks = meta["n_blocks"]
+    tok, msk, offsets, meta = load_samples(cfg.data_dir)
+    if meta["max_len"] != cfg.max_len or meta["align"] != cfg.align:
+        raise ValueError(
+            f"数据配置不匹配: 数据 max_len={meta['max_len']} align={meta['align']}，"
+            f"配置 max_len={cfg.max_len} align={cfg.align}；请用同一配置重新预处理"
+        )
+    batcher = SampleBatcher(tok, msk, offsets, cfg.batch_size, cfg.max_batch_tokens, cfg.align, cfg.seed)
+    print(
+        f"样本: {meta['n_samples']} 条，turn 对齐 {meta['align']}，"
+        f"batch_size<={cfg.batch_size}，token 预算 {cfg.max_batch_tokens}"
+    )
 
     model = SLM(cfg).to(device)
     model.loop.moe._acc_counts = None
@@ -264,13 +273,15 @@ def main():
                 exit_sum: torch.Tensor | None = None
 
                 for _ in range(accum):
-                    idx = np.random.randint(0, n_blocks, cfg.batch_size)
-                    tokens = torch.from_numpy(tok[idx]).to(device, dtype=torch.int64, non_blocking=True)
-                    mask = torch.from_numpy(msk[idx]).to(device, non_blocking=True)
+                    indices = batcher.next_batch()
+                    tok_np, msk_np = batcher.collate(indices)
+                    tokens = torch.from_numpy(tok_np).to(device, dtype=torch.int64, non_blocking=True)
+                    mask = torch.from_numpy(msk_np).to(device, non_blocking=True)
 
                     B, L = tokens.shape
                     Lp = L // cfg.patch_size
                     patch_mask = mask[:, : Lp * cfg.patch_size].view(B, Lp, cfg.patch_size).any(dim=-1).float()
+                    model.loop.moe._token_mask = patch_mask  # PAD 不参与专家负载统计
 
                     with torch.autocast("cuda", dtype=torch.bfloat16):
                         if want_exits:

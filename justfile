@@ -17,3 +17,7 @@ calibrate:
 # 用 config/config.toml 训练 + 校准一条龙
 pipeline:
     $Env:TRITON_DEFAULT_FP_FUSION = "1"; uv run slm-pipeline --config config/config.toml
+
+# 按 config 的 max_len/align 重新预处理语料
+data input="MiniYuanYuan/corpus/raw":
+    uv run slm-data --config config/config.toml --input {{input}}

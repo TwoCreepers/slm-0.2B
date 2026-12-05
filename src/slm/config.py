@@ -14,6 +14,7 @@ from typing import Any, get_args, get_origin, get_type_hints
 _FIELD_META: dict[str, tuple[str, str]] = {
     "vocab_size": ("data", "256 字节 + BOS/EOS/PAD，共 259"),
     "max_len": ("data", "byte 长度，需为 16 的倍数（patch 对齐）"),
+    "align": ("data", "turn 对齐粒度（须为 patch_size 的倍数）"),
     "data_dir": ("data", "tokenized 数据目录"),
     "d_model": ("model", "隐藏维度"),
     "rope_dim": ("model", "只旋转前 rope_dim 维（其余直通）"),
@@ -36,6 +37,7 @@ _FIELD_META: dict[str, tuple[str, str]] = {
     "moe_gate": ("moe", "门控函数名"),
     "tie_embedding": ("head", "输出头与 embedding 共享权重"),
     "batch_size": ("train", "每步样本数"),
+    "max_batch_tokens": ("train", "单个 micro-batch 的 token 预算；<=0 不限"),
     "grad_accum_steps": ("train", "梯度累积步数"),
     "seed": ("train", "随机种子"),
     "max_grad_norm": ("train", "梯度裁剪阈值"),
@@ -98,6 +100,7 @@ class SLMConfig:
     # ---- 数据 / 词表 ----
     vocab_size: int = 259  # 256 字节 + BOS/EOS/PAD
     max_len: int = 8192  # byte，=16 的倍数（patch 对齐）
+    align: int = 16  # 每个 turn 补齐到 align 的倍数（patch 对齐）
     data_dir: str = "data"
     # ---- 模型结构 ----
     d_model: int = 640
@@ -127,6 +130,7 @@ class SLMConfig:
     tie_embedding: bool = True
     # ---- 训练超参 ----
     batch_size: int = 4
+    max_batch_tokens: int = 8192  # 单个 micro-batch 的 token 预算
     grad_accum_steps: int = 1
     seed: int = 42
     max_grad_norm: float = 1.0

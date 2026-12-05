@@ -7,12 +7,11 @@ import re
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 
 from .config import SLMConfig
-from .data import load_blocks
+from .data import SampleBatcher, load_samples
 from .model import SLM
 
 _CKPT_RE = re.compile(r"ckpt_\d+")
@@ -64,13 +63,10 @@ def load_model(ckpt_path: Path, device: str) -> tuple[SLM, SLMConfig, Any]:
 def calibrate(
     model: SLM,
     cfg: SLMConfig,
-    tok,
-    msk,
-    n_blocks: int,
+    batcher: SampleBatcher,
     device: str,
     steps: int,
     lr: float,
-    batch_size: int,
     depths: list[int],
     delta: float,
     log_every: int,
@@ -102,9 +98,10 @@ def calibrate(
     loss_sum = 0.0
 
     for it in range(steps):
-        idx = np.random.randint(0, n_blocks, batch_size)
-        tokens = torch.from_numpy(tok[idx]).to(device, dtype=torch.int64, non_blocking=True)
-        mask = torch.from_numpy(msk[idx]).to(device, non_blocking=True)
+        indices = batcher.next_batch()
+        tok_np, msk_np = batcher.collate(indices)
+        tokens = torch.from_numpy(tok_np).to(device, dtype=torch.int64, non_blocking=True)
+        mask = torch.from_numpy(msk_np).to(device, non_blocking=True)
         b, length = tokens.shape
         lp = length // patch_size
         valid = mask[:, : lp * patch_size].view(b, lp, patch_size).any(dim=-1).float()
@@ -205,23 +202,26 @@ def main():
     else:
         depths = parse_depths(None, cfg.max_loop)
 
-    tok, msk, meta = load_blocks(cfg.data_dir)
+    tok, msk, offsets, meta = load_samples(cfg.data_dir)
+    if meta["max_len"] != cfg.max_len or meta["align"] != cfg.align:
+        raise ValueError(
+            f"数据配置不匹配: 数据 max_len={meta['max_len']} align={meta['align']}，"
+            f"配置 max_len={cfg.max_len} align={cfg.align}；请用同一配置重新预处理"
+        )
+    batcher = SampleBatcher(tok, msk, offsets, batch_size, cfg.max_batch_tokens, cfg.align, cfg.seed)
     print(
         f"[calibrate] ckpt={ckpt_path} step={payload.get('step')} "
         f"steps={steps} depths={depths} delta={delta} data={cfg.data_dir} "
-        f"config={cfg_path if cfg_path is not None else 'ckpt 内置'}",
+        f"samples={meta['n_samples']} config={cfg_path if cfg_path is not None else 'ckpt 内置'}",
         flush=True,
     )
     metrics = calibrate(
         model,
         cfg,
-        tok,
-        msk,
-        int(meta["n_blocks"]),
+        batcher,
         args.device,
         steps,
         lr,
-        batch_size,
         depths,
         delta,
         args.log_every,

@@ -20,6 +20,7 @@ def sqrtsoftplus(x: torch.Tensor) -> torch.Tensor:
 class MoE(nn.Module):
     e_bias: torch.Tensor
     _acc_counts: torch.Tensor | None
+    _token_mask: torch.Tensor | None
 
     def __init__(self, cfg):
         super().__init__()
@@ -37,6 +38,7 @@ class MoE(nn.Module):
         self.shared_up = nn.Linear(d, self.m_exp, bias=False)
         self.shared_down = nn.Linear(self.m_exp, d, bias=False)
         self._acc_counts = None
+        self._token_mask = None  # (B, L) patch 级有效 mask；PAD 不计入负载统计
         self._init()
 
     def _init(self):
@@ -82,10 +84,15 @@ class MoE(nn.Module):
         out = out + self.shared_down(sh)
 
         if torch.is_grad_enabled():
-            if self._acc_counts is None:
-                self._acc_counts = counts.detach().clone()
+            if self._token_mask is None:
+                stat_counts = counts
             else:
-                self._acc_counts = self._acc_counts + counts.detach()
+                valid = self._token_mask.reshape(-1).bool()
+                stat_counts = torch.bincount(exp_ids.reshape(N, self.topk)[valid].reshape(-1), minlength=self.n_experts)
+            if self._acc_counts is None:
+                self._acc_counts = stat_counts.detach().clone()
+            else:
+                self._acc_counts = self._acc_counts + stat_counts.detach()
 
         return out.view(B, L, d).to(x.dtype)
 
