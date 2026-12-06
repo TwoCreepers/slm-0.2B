@@ -1,6 +1,7 @@
 import numpy as np
 import torch
 import torch.nn.functional as F
+
 from slm.chat import load_model
 from slm.data import PAD, load_samples
 

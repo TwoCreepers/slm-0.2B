@@ -1,6 +1,7 @@
 """验证上采样/下采样分组 mask 的方向：每行恰有 1 个（上采样）或 factor 个（下采样）有效 key。"""
 
 import torch
+
 from slm.attention import group_mask, group_mask_expand
 from slm.config import SLMConfig
 from slm.model import SLM

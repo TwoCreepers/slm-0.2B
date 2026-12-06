@@ -1,4 +1,5 @@
 import torch
+
 from slm.config import SLMConfig
 from slm.model import SLM
 

@@ -64,7 +64,7 @@ select = [
 "**/__init__.py" = ["F401"]
 
 [tool.pyright]
-include = ["src"]
+include = ["src", "scripts"]
 exclude = ["**/__pycache__", "**/.venv"]
 pythonVersion = "3.13"
 typeCheckingMode = "standard"

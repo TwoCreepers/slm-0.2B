@@ -26,5 +26,6 @@ r1.backward()
 r2 = silu_attn_window(q2, k2, v2, a2, 8).sum()
 r2.backward()
 for name, t1, t2 in [("q", q1, q2), ("k", k1, k2), ("v", v1, v2), ("a", a1, a2)]:
+    assert t1.grad is not None and t2.grad is not None
     d = (t1.grad - t2.grad).abs().max().item()
     print(f"grad {name}: max|diff|={d:.3e}", "OK" if d < 1e-5 else "FAIL")

@@ -1,5 +1,5 @@
-import time
 import torch
+
 from slm.chat import build_ids, decode, generate, load_model
 
 model, cfg = load_model("checkpoints/ckpt_0042000_exitcal.pt", None, "cuda")

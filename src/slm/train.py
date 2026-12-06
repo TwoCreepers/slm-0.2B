@@ -120,7 +120,6 @@ def save_checkpoint(model, muon, adamw, step, cfg, ckpt_dir, keep_last_k):
     tmp_path.replace(ckpt_path)
     ckpts = sorted(ckpt_dir.glob("ckpt_*.pt"))
     for old in ckpts[:-keep_last_k]:
-        tag = old.stem.split("_")[1]
         old.unlink(missing_ok=True)
 
 

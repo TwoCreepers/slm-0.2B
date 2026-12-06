@@ -35,7 +35,8 @@ class _MoEFused(torch.autograd.Function):
         return out
 
     @staticmethod
-    def backward(ctx, dout):
+    def backward(ctx, *grad_outputs):
+        (dout,) = grad_outputs
         x, w_gate, w_up, w_down, offsets, sorted_tok, sorted_w = ctx.saved_tensors
         E, d, m = w_gate.shape
         counts = offsets[1:] - offsets[:-1]  # (E,)
