@@ -32,6 +32,10 @@ class SLM(nn.Module):
         # 输出头前归一化：byte_ctx 与上采样输出相加后带 DC 偏移，不归一化会让 logits
         # 尺度到几百（CE 初始 600+），这里统一压回单位 RMS。
         self.final_norm = RMSNorm(d)
+        # byte_ctx 跳跃连接的 per-channel 门控：sigmoid 到 (0,1)，初值 2.0 -> 0.88，
+        # 既接近「全量 skip」（patch 内字节上下文是必需信息），又给模型往下调的空间；
+        # 训练后看这条向量的分布，就能知道各通道对 skip 的依赖程度（诊断用）。
+        self.byte_gate = nn.Parameter(torch.full((d,), 2.0))
         if cfg.tie_embedding:
             self.head = None  # 复用 embed.weight
         else:
@@ -78,7 +82,8 @@ class SLM(nn.Module):
         for up in self.ups:
             x = up(x)  # 上采样
         if byte_ctx is not None:
-            x = x + byte_ctx
+            gate = torch.sigmoid(self.byte_gate).to(x.dtype)  # (d,) 逐通道
+            x = x + gate * byte_ctx
         x = x + self.back_swa(x, self.rope_byte)  # 后端因果滑窗（残差）
         x = self.final_norm(x)
         return F.linear(x, self.embed.weight) if self.head is None else self.head(x)

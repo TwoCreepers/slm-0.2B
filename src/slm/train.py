@@ -327,7 +327,12 @@ def main():
                     writer.add_scalar("loops", loops, step)
                     writer.add_scalar("lr", lr, step)
                     writer.add_scalar("grad_norm", float(grad_norm), step)
-                    msg = f"step {step}: loss={avg_loss:.4f} ce={avg_ce:.4f} loops={loops} gnorm={float(grad_norm):.2f}"
+                    bgate = float(torch.sigmoid(model.byte_gate).mean())
+                    writer.add_scalar("byte_gate", bgate, step)
+                    msg = (
+                        f"step {step}: loss={avg_loss:.4f} ce={avg_ce:.4f} loops={loops} "
+                        f"gnorm={float(grad_norm):.2f} bgate={bgate:.3f}"
+                    )
                     if exit_sum is not None:
                         avg_exit = (exit_sum / accum).item()
                         writer.add_scalar("loss_exit", avg_exit, step)
