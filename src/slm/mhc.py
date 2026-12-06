@@ -31,7 +31,14 @@ class MHC(nn.Module):
         self.n = cfg.mhc_n
         self.n_groups = n_groups
         self.pre_raw = nn.Parameter(torch.zeros(n_groups, self.n))
-        self.post = nn.Parameter(torch.full((n_groups, self.n), 1.0 / self.n))
+        # H_post 初值必须各流不同：若 post 各流相同、res 初始≈I，且 n 条流的初值相同，
+        # 则 x_{t+1} = H_res·x_t + H_post·F(...) 会永远保持各流相同（res 行和为 1，
+        # 同值混合仍是同值），所有 mHC 参数的梯度也恒对称 —— mHC 退化成普通残差，
+        # 42k 步实测：pre_raw 始终为 0、post 各流始终相等、各流差值恒为 0。
+        # 这里按流指数递增初始化（rate=0.2 -> n=2 时 (0.45, 0.55)），只打破对称、不改总尺度。
+        rate = 0.2
+        weight = torch.exp(rate * torch.arange(self.n, dtype=torch.float32))
+        self.post = nn.Parameter((weight / weight.sum()).unsqueeze(0).repeat(n_groups, 1))
         # 初始 res 接近单位阵：exp(eye*4) 对角 >> 非对角，Sinkhorn 后 ≈ I（即初始≈标准残差）
         self.res_raw = nn.Parameter(torch.eye(self.n).unsqueeze(0).repeat(n_groups, 1, 1) * 4.0)
 
