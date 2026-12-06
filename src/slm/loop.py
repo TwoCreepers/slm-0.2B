@@ -76,6 +76,39 @@ class LoopBlock(nn.Module):
         exits: list[torch.Tensor] = []
         states: list[torch.Tensor] = []
         feats: list[torch.Tensor] = []
+        # 专家权重每轮循环只 cast 一次：否则 16 步各存一份 bf16 副本（≈6GB）
+        self.moe.set_prepared_weights(self.moe.expanded_weights(x_flows.dtype))
+        try:
+            return self._run_loop(
+                x_flows,
+                block,
+                total,
+                return_exits=return_exits,
+                collect_states=collect_states,
+                early_exit=early_exit,
+                exit_threshold=exit_threshold,
+                exits=exits,
+                states=states,
+                feats=feats,
+            )
+        finally:
+            self.moe.set_prepared_weights(None)
+
+    def _run_loop(
+        self,
+        x_flows,
+        block,
+        total: int,
+        *,
+        return_exits: bool,
+        collect_states: bool,
+        early_exit: bool,
+        exit_threshold: float,
+        exits: list[torch.Tensor],
+        states: list[torch.Tensor],
+        feats: list[torch.Tensor],
+    ):
+        """真正的循环体（拆出来是为了让 prepared 权重的清理走 finally）。"""
         for t in range(total):
             g_attn = self.cfg.loop_group_of(t, "attn")
             g_mhc = self.cfg.loop_group_of(t, "mhc")
