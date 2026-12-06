@@ -72,13 +72,13 @@ class SLM(nn.Module):
         x = self.final_norm(x)
         return F.linear(x, self.embed.weight) if self.head is None else self.head(x)
 
-    def forward(self, tokens, return_exits=False, loop_steps=None):
+    def forward(self, tokens, return_exits=False, loop_steps=None, early_exit=False, exit_threshold=0.5):
         x_flows, byte_ctx = self.encode_with_ctx(tokens)
         exits = None
         if return_exits:
             x_flows, exits = self.loop(x_flows, return_exits=True, steps=loop_steps)
         else:
-            x_flows = self.loop(x_flows, steps=loop_steps)
+            x_flows = self.loop(x_flows, steps=loop_steps, early_exit=early_exit, exit_threshold=exit_threshold)
         logits = self.decode(x_flows, byte_ctx)
         if return_exits:
             return logits, exits

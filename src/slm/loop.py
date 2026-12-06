@@ -43,9 +43,18 @@ class LoopBlock(nn.Module):
         z = z + f
         return z, f
 
-    def forward(self, x_flows, return_exits=False, steps=None, collect_states=False):
+    def forward(
+        self,
+        x_flows,
+        return_exits=False,
+        steps=None,
+        collect_states=False,
+        early_exit=False,
+        exit_threshold=0.5,
+    ):
         total = self.cfg.max_loop if steps is None else steps
         total = max(1, min(int(total), self.cfg.max_loop))
+        self._loops_used = total
         block = self._compiled_block or self._block_fn
         exits: list[torch.Tensor] = []
         states: list[torch.Tensor] = []
@@ -62,6 +71,12 @@ class LoopBlock(nn.Module):
             if return_exits:
                 exits.append(self.exit_head(f).squeeze(-1) + self.exit_emb[t])
             x_flows = self.mhc.step(x_flows, z, g_mhc)
+            if early_exit:
+                # 只看最后一个 patch 位置：它决定当前要生成的字节。概率超过阈值即提前退出。
+                p = torch.sigmoid(self.exit_head(f[:, -1]).squeeze(-1) + self.exit_emb[t])
+                if float(p.min()) > exit_threshold:
+                    self._loops_used = t + 1
+                    break
             if collect_states:
                 states.append(x_flows)
                 feats.append(f)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import time
 from pathlib import Path
 
 import torch
@@ -61,23 +62,38 @@ def generate(
     top_p: float = 0.9,
     top_k: int = 0,
     loop_steps: int | None = None,
+    early_exit: bool = True,
+    exit_threshold: float = 0.5,
     device: str = "cuda",
-) -> list[int]:
+) -> tuple[list[int], dict[str, float]]:
+    """逐字节自回归生成，返回 (新 token, 统计)。统计含 tok/s 与 exit 头控制的平均 loop 数。"""
     start = len(ids)
     out = list(ids)
+    loops_sum = 0
+    tokens = 0
+    t0 = time.perf_counter()
     for _ in range(max_new):
         length = len(out)
         padded = out + [PAD] * ((-length) % PATCH_SIZE)
         x = torch.tensor([padded], dtype=torch.long, device=device)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=str(device).startswith("cuda")):
-            logits = model(x, loop_steps=loop_steps)
+            logits = model(x, loop_steps=loop_steps, early_exit=early_exit, exit_threshold=exit_threshold)
+        loops_sum += int(getattr(model.loop, "_loops_used", 0))
         nxt = sample_token(logits[0, length - 1], temperature, top_p, top_k)
         if nxt == EOS:
             break
         if nxt in (BOS, PAD):
             continue
         out.append(nxt)
-    return out[start:]
+        tokens += 1
+    dt = time.perf_counter() - t0
+    stats = {
+        "tokens": float(tokens),
+        "seconds": dt,
+        "tok_per_s": tokens / max(dt, 1e-9),
+        "avg_loops": loops_sum / max(tokens, 1),
+    }
+    return out[start:], stats
 
 
 def load_model(ckpt_path: str | None, config_path: str | None, device: str) -> tuple[SLM, SLMConfig]:
@@ -108,6 +124,13 @@ def main() -> None:
     ap.add_argument("--top-p", type=float, default=0.9)
     ap.add_argument("--top-k", type=int, default=0)
     ap.add_argument("--loop-steps", type=int, default=None, help="推理循环步数，默认用配置的 max_loop")
+    ap.add_argument(
+        "--early-exit",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="用 exit 头提前退出循环（默认开）",
+    )
+    ap.add_argument("--exit-threshold", type=float, default=0.5, help="exit 头停下的概率阈值")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
 
@@ -117,9 +140,9 @@ def main() -> None:
         turns.append(("user", args.system))
         turns.append(("assistant", "好的。"))
 
-    def reply(text: str) -> str:
+    def reply(text: str) -> tuple[str, dict[str, float]]:
         turns.append(("user", text))
-        new_ids = generate(
+        new_ids, stats = generate(
             model,
             build_ids(turns),
             max_new=args.max_new,
@@ -127,14 +150,18 @@ def main() -> None:
             top_p=args.top_p,
             top_k=args.top_k,
             loop_steps=args.loop_steps,
+            early_exit=args.early_exit,
+            exit_threshold=args.exit_threshold,
             device=args.device,
         )
         answer = decode(new_ids)
         turns.append(("assistant", answer))
-        return answer
+        return answer, stats
 
     if args.prompt:
-        print(reply(args.prompt))
+        answer, st = reply(args.prompt)
+        print(f"模型> {answer}")
+        print(f"  [{st['tok_per_s']:.1f} tok/s | 平均 loop {st['avg_loops']:.2f} | {int(st['tokens'])} tok / {st['seconds']:.1f}s]")
         return
 
     print("交互模式：直接输入问题，Ctrl-C 退出。")
@@ -145,8 +172,9 @@ def main() -> None:
             break
         if not text:
             continue
-        answer = reply(text)
+        answer, st = reply(text)
         print(f"模型> {answer}")
+        print(f"  [{st['tok_per_s']:.1f} tok/s | 平均 loop {st['avg_loops']:.2f} | {int(st['tokens'])} tok / {st['seconds']:.1f}s]")
 
 
 if __name__ == "__main__":
