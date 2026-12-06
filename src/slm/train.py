@@ -290,6 +290,8 @@ def main():
                     break
                 loops = sample_depth(cfg, schedule_depth, depth_sampler, depth_low)
                 model.loop.moe._acc_counts = None  # 本步清零
+                log_now = step % cfg.log_every == 0 or step < 3
+                model.loop.track_flow_diff = log_now  # 只在记日志的步统计 n 流差异
 
                 # 学习率按优化步推进（累积的 k 个 micro-batch 共用一个 lr）
                 lr = cfg.lr * lr_schedule(
@@ -347,7 +349,7 @@ def main():
                     with torch.no_grad():
                         model.loop.moe.update_bias(model.loop.moe._acc_counts)
 
-                if step % cfg.log_every == 0 or step < 3:
+                if log_now:
                     avg_loss = (loss_sum / accum).item()
                     avg_ce = (ce_sum / accum).item()
                     writer.add_scalar("loss", avg_loss, step)
@@ -357,10 +359,15 @@ def main():
                     writer.add_scalar("grad_norm", float(grad_norm), step)
                     bgate = float(torch.sigmoid(model.byte_gate).mean())
                     writer.add_scalar("byte_gate", bgate, step)
+                    flow_diff = model.loop.flow_diff
+                    if flow_diff is not None:
+                        writer.add_scalar("flow_diff", flow_diff, step)
                     msg = (
                         f"step {step}: loss={avg_loss:.4f} ce={avg_ce:.4f} loops={loops} "
                         f"gnorm={float(grad_norm):.2f} bgate={bgate:.3f}"
                     )
+                    if flow_diff is not None:
+                        msg += f" fdiff={flow_diff:.3f}"
                     if exit_sum is not None:
                         avg_exit = (exit_sum / accum).item()
                         writer.add_scalar("loss_exit", avg_exit, step)

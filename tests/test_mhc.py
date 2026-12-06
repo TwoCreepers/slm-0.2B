@@ -54,3 +54,18 @@ def test_flows_diverge_after_a_few_steps(make_cfg, device) -> None:
         assert torch.allclose(mixed, plain)
         model.loop.mhc.pre_raw.add_(torch.randn_like(model.loop.mhc.pre_raw))
         assert not torch.allclose(model.loop.mhc.pre_mix(out, 0), plain)
+
+def test_flow_diff_diagnostic(make_cfg, device) -> None:
+    """flow_diff 只在 track_flow_diff=True 时计算，用于监控 mHC 是否塌回对称。"""
+    cfg = make_cfg(max_loop=2, attn_loop_group_boundaries=(1, 2), mhc_loop_group_boundaries=(1, 2))
+    model = SLM(cfg).to(device).eval()
+    tokens = torch.randint(1, 256, (1, 32), device=device)
+    assert model.loop.flow_diff is None
+    with torch.no_grad():
+        model(tokens, loop_steps=2)
+    assert model.loop.flow_diff is None, "默认不该有额外开销"
+    model.loop.track_flow_diff = True
+    with torch.no_grad():
+        model(tokens, loop_steps=2)
+    assert model.loop.flow_diff is not None
+    assert model.loop.flow_diff > 0, "各流已分化，差异应大于 0"

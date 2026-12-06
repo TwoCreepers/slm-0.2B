@@ -32,11 +32,22 @@ class LoopBlock(nn.Module):
         self.rope_main = RoPE(cfg.rope_dim, cfg.rope_base_main, cfg.max_len // cfg.patch_size)
         self._compiled_block: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None
         self._loops_used = cfg.max_loop
+        self.track_flow_diff = False  # 训练循环只在要记日志的步打开（要一次 GPU 同步）
+        self._flow_diff: float | None = None
 
     @property
     def loops_used(self) -> int:
         """上一次 forward 实际跑了几步（早退时小于 max_loop）。"""
         return self._loops_used
+
+    @property
+    def flow_diff(self) -> float | None:
+        """最近一次 forward 的 n 流差异（track_flow_diff=True 时才有值）；n=1 恒为 0。
+
+        诊断 mHC 是否真的分化：如果训练中它单调趋近 0，说明各流又塌回同一份拷贝，
+        mHC 就等于普通残差（历史上就是这个 bug，42k 步实测恒为 0）。
+        """
+        return self._flow_diff
 
     def compile_block(self, mode: str = "max-autotune-no-cudagraphs") -> None:
         """只编译单次循环：循环控制留在 Python 层，这样步数可以动态变（早退/深度调度）。"""
@@ -86,6 +97,9 @@ class LoopBlock(nn.Module):
             if collect_states:
                 states.append(x_flows)
                 feats.append(f)
+        if self.track_flow_diff:
+            with torch.no_grad():
+                self._flow_diff = float((x_flows - x_flows.mean(dim=2, keepdim=True)).abs().max())
         if collect_states:
             return x_flows, states, feats, exits
         if return_exits:
