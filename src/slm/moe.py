@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -17,14 +19,14 @@ def sqrtsoftplus(x: torch.Tensor) -> torch.Tensor:
     return torch.sqrt(F.softplus(x))
 
 
-def _group_index(sorted_tok: torch.Tensor, offsets: torch.Tensor, max_n: int) -> torch.Tensor:
-    """k 个 (token, expert) 对 -> padding 后 (E*max_n) 的槽位下标（专家内连续排列）。"""
-    E = offsets.numel() - 1
-    counts = offsets[1:] - offsets[:-1]
-    rows = torch.arange(sorted_tok.numel(), device=sorted_tok.device)
-    expert = torch.repeat_interleave(torch.arange(E, device=sorted_tok.device), counts)
-    pos = rows - offsets[:-1].repeat_interleave(counts)
-    return expert * max_n + pos
+def _group_index(expert_sorted: torch.Tensor, offsets: torch.Tensor, max_n: int) -> torch.Tensor:
+    """k 个 (token, expert) 对 -> padding 后 (E*max_n) 的槽位下标（专家内连续排列）。
+
+    slot = row + expert*max_n - offsets[expert]；expert 已按升序排好，
+    所以 offsets[expert] 一次 gather 即可，省掉两次 repeat_interleave + arange(E)。
+    """
+    rows = torch.arange(expert_sorted.numel(), device=expert_sorted.device)
+    return rows + expert_sorted * max_n - offsets[expert_sorted]
 
 
 def moe_experts(
@@ -34,6 +36,7 @@ def moe_experts(
     sorted_tok: torch.Tensor,
     sorted_w: torch.Tensor,
     max_n: int,
+    expert_sorted: torch.Tensor,
 ) -> torch.Tensor:
     """分组 bmm：把每个专家的 token 塞进 padding 槽位，一次算完全部专家。
 
@@ -42,7 +45,7 @@ def moe_experts(
     w_gate, w_up, w_down = weights
     E, d, m = w_gate.shape
     N = flat.shape[0]
-    idx = _group_index(sorted_tok, offsets, max_n)
+    idx = _group_index(expert_sorted, offsets, max_n)
     X = torch.zeros(E * max_n, d, device=flat.device, dtype=flat.dtype)
     X.index_copy_(0, idx, flat[sorted_tok])
     X = X.view(E, max_n, d)
@@ -82,6 +85,7 @@ class MoE(nn.Module):
         self._acc_counts = None
         self._token_mask = None  # (B, L) patch 级有效 mask；PAD 不计入负载统计
         self._prepared: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._prepared_shared: tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], ...] | None = None
         self._init()
 
     def _init(self):
@@ -100,44 +104,66 @@ class MoE(nn.Module):
         )
 
     def set_prepared_weights(self, weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None) -> None:
-        """缓存 cast 好的专家权重（LoopBlock 每轮设置一次，结束清空）。"""
+        """缓存 cast 好的专家权重（LoopBlock 每轮设置一次，结束清空）。
+
+        共享专家也跟着 cast：它们原先在 fp32 的 SIMT 上算，走 bf16 能用 tensor core。
+        """
         self._prepared = weights
+        if weights is None:
+            self._prepared_shared = None
+        else:
+            dt = weights[0].dtype
+            self._prepared_shared = tuple(
+                (
+                    cast(torch.Tensor, sg.weight).to(dt),
+                    cast(torch.Tensor, su.weight).to(dt),
+                    cast(torch.Tensor, sd.weight).to(dt),
+                )
+                for sg, su, sd in zip(self.shared_gates, self.shared_ups, self.shared_downs, strict=True)
+            )
 
     def _route(
         self, flat: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor, torch.Tensor]:
-        """路由：返回 (offsets, sorted_tok, sorted_w, max_n, counts, exp_ids)。分数用 fp32 算。"""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor, torch.Tensor]:
+        """路由：返回 (offsets, sorted_tok, sorted_w, expert_sorted, max_n, counts, exp_ids)。
+
+        分数用 fp32 算。所有下标都在 GPU 上生成，只有 max_n 需要回 CPU（见 forward 的说明）。
+        """
         scores = sqrtsoftplus(self.gate(flat.float()) + self.e_bias)
         topk_scores, topk_idx = torch.topk(scores, self.topk, dim=-1)
         topk_scores = topk_scores / topk_scores.sum(-1, keepdim=True)
-        N = flat.shape[0]
+        K = self.topk
         exp_ids = topk_idx.reshape(-1)
-        tok_ids = torch.arange(N, device=flat.device).repeat_interleave(self.topk)
         w = topk_scores.reshape(-1)
         _, order = exp_ids.sort()
-        sorted_tok = tok_ids[order]
+        sorted_tok = order // K  # 位置 p 对应 token p//K，省一次 arange+repeat_interleave
         sorted_w = w[order]
+        expert_sorted = exp_ids[order]
         counts = torch.bincount(exp_ids, minlength=self.n_experts)
-        offsets = torch.cat([torch.zeros(1, device=flat.device, dtype=torch.long), counts.cumsum(0)])
+        offsets = counts.cumsum(0) - counts  # 前缀和起点，省掉 cat+zeros
         max_n = int(counts.max()) if counts.numel() else 0
-        return offsets, sorted_tok, sorted_w, max_n, counts, exp_ids
+        return offsets, sorted_tok, sorted_w, expert_sorted, max_n, counts, exp_ids
 
     @torch.compiler.disable  # _route 里有 int(counts.max()) 同步，编不过；实测放开也只省 3ms
     def forward(self, x: torch.Tensor) -> torch.Tensor:  # pyright: ignore[reportIncompatibleMethodOverride]
         B, L, d = x.shape
         flat = x.reshape(B * L, d)  # 计算 dtype 跟 autocast 走：bf16 训练走 tensor core
-        offsets, sorted_tok, sorted_w, max_n, counts, exp_ids = self._route(flat)
+        offsets, sorted_tok, sorted_w, expert_sorted, max_n, counts, exp_ids = self._route(flat)
         weights = self._prepared if self._prepared is not None else self.expanded_weights(flat.dtype)
         if max_n == 0:
             out = torch.zeros(flat.shape[0], d, device=flat.device, dtype=torch.float32)
         else:
-            out = moe_experts(flat, weights, offsets, sorted_tok, sorted_w, max_n)
+            out = moe_experts(flat, weights, offsets, sorted_tok, sorted_w, max_n, expert_sorted)
 
-        # 共享专家只有 1~4 组，用 fp32 算（权重也是 fp32），避免和 autocast 的 dtype 打架
-        sh_in = flat.float()
+        # 共享专家只有 1~4 组：有 cast 好的权重就走 bf16 tensor core，累加仍在 fp32
         sh_out = torch.zeros_like(out)
-        for sg, su, sd in zip(self.shared_gates, self.shared_ups, self.shared_downs, strict=True):
-            sh_out = sh_out + sd(F.silu(sg(sh_in)) * su(sh_in))
+        if self._prepared_shared is not None:
+            for wg, wu, wd in self._prepared_shared:
+                sh_out = sh_out + F.linear(F.silu(F.linear(flat, wg)) * F.linear(flat, wu), wd).float()
+        else:
+            sh_in = flat.float()
+            for sg, su, sd in zip(self.shared_gates, self.shared_ups, self.shared_downs, strict=True):
+                sh_out = sh_out + sd(F.silu(sg(sh_in)) * su(sh_in))
         out = out + sh_out
 
         if torch.is_grad_enabled():
