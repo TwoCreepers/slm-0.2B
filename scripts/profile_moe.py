@@ -63,7 +63,7 @@ def main() -> None:
         t_exp = timeit(lambda: moe.expanded_weights(torch.bfloat16))
         from slm.moe import moe_experts
 
-        t_experts = timeit(lambda: moe_experts(flat, weights, out_r[0], out_r[1], out_r[2], out_r[4], out_r[3]))
+        t_experts = timeit(lambda: moe_experts(flat, weights, out_r[0], out_r[1], out_r[2], out_r[3], out_r[4]))
         sh_in = flat.float()
         t_shared = timeit(
             lambda: [sd(torch.nn.functional.silu(sg(sh_in)) * su(sh_in)) for sg, su, sd in zip(moe.shared_gates, moe.shared_ups, moe.shared_downs, strict=True)]

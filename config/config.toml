@@ -36,6 +36,7 @@ n_shared = 1  # 共享专家数（每个 token 过全部共享专家，输出直
 m_exp = 768  # 专家中间维（0.2B 目标）
 moe_topk = 8  # 每 token 激活的专家数
 moe_gate = "sqrtsoftplus"  # 门控函数名
+moe_capacity_factor = 1.5  # 容量路由：每专家槽位 = ceil(max_patch*topk/n_experts*factor)，超出丢弃
 
 # 输出头
 [head]
