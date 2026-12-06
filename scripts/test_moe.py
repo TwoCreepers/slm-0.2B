@@ -32,8 +32,10 @@ def ref_forward(m: MoE, x: torch.Tensor) -> torch.Tensor:
             acc = acc + topv[i, j] * (h @ wd[e])
         accs.append(acc)
     out = torch.stack(accs).view(B, L, d)
-    sh = F.silu(m.shared_gate(flat)) * m.shared_up(flat)
-    return out + m.shared_down(sh).view(B, L, d)
+    sh_out = torch.zeros_like(out)
+    for sg, su, sd in zip(m.shared_gates, m.shared_ups, m.shared_downs, strict=True):
+        sh_out = sh_out + sd(F.silu(sg(flat)) * su(flat)).view(B, L, d)
+    return out + sh_out
 
 
 def main() -> None:
@@ -44,6 +46,7 @@ def main() -> None:
     cfg.n_experts = 8
     cfg.m_exp = 64
     cfg.moe_topk = 2
+    cfg.n_shared = 2  # 顺带验证多共享专家
     m1 = MoE(cfg).cuda()
     m2 = copy.deepcopy(m1).cuda()
     base = torch.randn(2, 8, cfg.d_model, device="cuda")
@@ -67,9 +70,12 @@ def main() -> None:
     for name in ("w_gate", "w_up", "w_down"):
         g1, g2 = getattr(m1, name).grad, getattr(m2, name).grad
         print(f"{name}: grad1_none={g1 is None} abs_err={abs_err(g1, g2):.2e} rel_err={rel(g1, g2):.2e}")
-    for name in ("gate", "shared_gate", "shared_up", "shared_down"):
-        g1, g2 = getattr(m1, name).weight.grad, getattr(m2, name).weight.grad
-        print(f"{name}.weight: grad1_none={g1 is None} abs_err={abs_err(g1, g2):.2e} rel_err={rel(g1, g2):.2e}")
+    g1, g2 = m1.gate.weight.grad, m2.gate.weight.grad
+    print(f"gate.weight: grad1_none={g1 is None} abs_err={abs_err(g1, g2):.2e} rel_err={rel(g1, g2):.2e}")
+    for attr in ("shared_gates", "shared_ups", "shared_downs"):
+        for i, (mod1, mod2) in enumerate(zip(getattr(m1, attr), getattr(m2, attr), strict=True)):
+            g1, g2 = mod1.weight.grad, mod2.weight.grad
+            print(f"{attr}[{i}].weight: grad1_none={g1 is None} abs_err={abs_err(g1, g2):.2e} rel_err={rel(g1, g2):.2e}")
     print(f"x.grad: abs_err={abs_err(x1.grad, x2.grad):.2e} rel_err={rel(x1.grad, x2.grad):.2e}")
 
 

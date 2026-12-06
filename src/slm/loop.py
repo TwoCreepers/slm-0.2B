@@ -31,6 +31,12 @@ class LoopBlock(nn.Module):
         self.exit_emb = nn.Parameter(torch.zeros(cfg.max_loop))
         self.rope_main = RoPE(cfg.rope_dim, cfg.rope_base_main, cfg.max_len // cfg.patch_size)
         self._compiled_block: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None
+        self._loops_used = cfg.max_loop
+
+    @property
+    def loops_used(self) -> int:
+        """上一次 forward 实际跑了几步（早退时小于 max_loop）。"""
+        return self._loops_used
 
     def compile_block(self, mode: str = "max-autotune-no-cudagraphs") -> None:
         """只编译单次循环：循环控制留在 Python 层，这样步数可以动态变（早退/深度调度）。"""

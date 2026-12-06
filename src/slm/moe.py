@@ -1,4 +1,4 @@
-"""MoE：128 专家 + 1 共享专家，sqrtsoftplus 门控 + DeepSeek 偏置负载均衡（无 aux loss）。
+"""MoE：128 专家（topk 路由）+ n_shared 个共享专家，sqrtsoftplus 门控 + DeepSeek 偏置负载均衡（无 aux loss）。
 
 专家权重 3D 连续存储（triton 直接传指针）；前向用 triton fused kernel（分组 gate/up/down）。
 内部全 fp32（精度），输出回原 dtype；负载均衡 forward 累加 _acc_counts。
@@ -101,9 +101,13 @@ class MoE(nn.Module):
         self.w_gate = nn.Parameter(torch.empty(cfg.n_experts * d, self.m_exp))
         self.w_up = nn.Parameter(torch.empty(cfg.n_experts * d, self.m_exp))
         self.w_down = nn.Parameter(torch.empty(cfg.n_experts * self.m_exp, d))
-        self.shared_gate = nn.Linear(d, self.m_exp, bias=False)
-        self.shared_up = nn.Linear(d, self.m_exp, bias=False)
-        self.shared_down = nn.Linear(self.m_exp, d, bias=False)
+        # 共享专家：n_shared 个，每个 token 都过全部共享专家（无门控），输出累加。
+        if cfg.n_shared < 1:
+            raise ValueError(f"n_shared 必须 >= 1，实际 {cfg.n_shared}")
+        self.n_shared = cfg.n_shared
+        self.shared_gates = nn.ModuleList([nn.Linear(d, self.m_exp, bias=False) for _ in range(self.n_shared)])
+        self.shared_ups = nn.ModuleList([nn.Linear(d, self.m_exp, bias=False) for _ in range(self.n_shared)])
+        self.shared_downs = nn.ModuleList([nn.Linear(self.m_exp, d, bias=False) for _ in range(self.n_shared)])
         self._acc_counts = None
         self._token_mask = None  # (B, L) patch 级有效 mask；PAD 不计入负载统计
         self._init()
@@ -143,8 +147,10 @@ class MoE(nn.Module):
             sorted_w,
         )
 
-        sh = F.silu(self.shared_gate(flat)) * self.shared_up(flat)
-        out = out + self.shared_down(sh)
+        sh_out = torch.zeros_like(out)
+        for sg, su, sd in zip(self.shared_gates, self.shared_ups, self.shared_downs, strict=True):
+            sh_out = sh_out + sd(F.silu(sg(flat)) * su(flat))
+        out = out + sh_out
 
         if torch.is_grad_enabled():
             if self._token_mask is None:

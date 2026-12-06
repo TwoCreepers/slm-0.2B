@@ -23,6 +23,7 @@ _FIELD_META: dict[str, tuple[str, str]] = {
     "swa_window": ("model", "因果滑窗：self + 前 swa_window-1 个 token，可跨 patch"),
     "down_factor": ("model", "每次下采样倍数"),
     "n_down": ("model", "下采样次数，patch = down_factor ** n_down 个 byte"),
+    "decode_flow_mix": ("model", "解码时 n 条残差流的汇聚方式：mhc=复用主层 H_pre，mean=算术平均"),
     "n_heads": ("loop", "主层注意力头数"),
     "n_kv_heads": ("loop", "KV 头数，q:k = n_heads:n_kv_heads（GQA）"),
     "max_loop": ("loop", "最大循环步数"),
@@ -112,6 +113,8 @@ class SLMConfig:
     # ---- 下/上采样 ----
     down_factor: int = 4
     n_down: int = 2  # patch = 16 byte
+    # ---- 解码时 n 流汇聚 ----
+    decode_flow_mix: str = "mhc"  # mhc=复用主层 H_pre（n->1），mean=算术平均
     # ---- 主层 Loop ----
     n_heads: int = 4
     n_kv_heads: int = 2  # q:k = 2:1 GQA

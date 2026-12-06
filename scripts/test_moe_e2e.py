@@ -23,4 +23,5 @@ for name in ("w_gate", "w_up", "w_down"):
     g = getattr(m.loop.moe, name).grad
     print(f"{name}: none={g is None} norm={g.norm().item() if g is not None else 0:.4f}")
 print(f"gate.weight: none={m.loop.moe.gate.weight.grad is None}")
-print(f"shared_gate.weight: none={m.loop.moe.shared_gate.weight.grad is None}")
+for i, mod in enumerate(m.loop.moe.shared_gates):
+    print(f"shared_gates[{i}].weight: none={mod.weight.grad is None}")

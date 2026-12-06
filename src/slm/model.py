@@ -15,6 +15,8 @@ from .rope import RoPE
 class SLM(nn.Module):
     def __init__(self, cfg):
         super().__init__()
+        if cfg.decode_flow_mix not in ("mhc", "mean"):
+            raise ValueError(f"decode_flow_mix 只能是 mhc / mean，实际 {cfg.decode_flow_mix!r}")
         self.cfg = cfg
         d = cfg.d_model
         self.embed = nn.Embedding(cfg.vocab_size, d)
@@ -59,10 +61,19 @@ class SLM(nn.Module):
 
         关键：patch 级表示右移一个 patch 再上采样。patch g 的表示由 patch g 内全部
         字节（含未来）汇聚而来，若直接解码 patch g 的字节就会「偷看答案」；右移后
-        patch g 的字节只由 patch g-1 及更早的表示决定，字节级局部上下文由 byte_ctx
+         patch g 的字节只由 patch g-1 及更早的表示决定，字节级局部上下文由 byte_ctx
         和后端因果滑窗提供，整条链路严格因果。
+
+        n 条残差流怎么汇聚由 cfg.decode_flow_mix 决定：默认复用主层 mHC 的 H_pre
+        （n->1 映射），取「下一步循环」所属分组；mean 则退化成算术平均。
         """
-        x = x_flows.mean(dim=2)  # (B, L', d) 汇聚 n 流（后续可改 pre_mix）
+        if self.cfg.decode_flow_mix == "mhc":
+            # H_pre 就是主层每步把 n 流拼成 layer 输入的那个映射，解码读到的组合与
+            # 「下一步主层会看到的」一致；用下一步的分组，早退时也能保持深度语义连续。
+            group = self.cfg.loop_group_of(min(self.loop.loops_used, self.cfg.max_loop - 1), "mhc")
+            x = self.loop.mhc.pre_mix(x_flows, group)  # (B, L', d)
+        else:
+            x = x_flows.mean(dim=2)  # (B, L', d) 算术平均
         x = F.pad(x[:, :-1], (0, 0, 1, 0))  # patch g <- patch g-1
         for up in self.ups:
             x = up(x)  # 上采样

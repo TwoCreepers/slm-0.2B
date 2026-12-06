@@ -17,6 +17,7 @@ rope_base_main = 10000.0  # 主层 RoPE base（patch 分辨率），建议 /16 �
 swa_window = 8  # 因果滑窗：self + 前 swa_window-1 个 token，可跨 patch
 down_factor = 4  # 每次下采样倍数
 n_down = 2  # 下采样次数，patch = down_factor ** n_down 个 byte
+decode_flow_mix = "mhc"  # 解码时 n 条残差流的汇聚方式：mhc=复用主层 H_pre，mean=算术平均
 
 # 主层 Loop
 [loop]
@@ -31,7 +32,7 @@ mhc_loop_group_boundaries = [2, 5, 10, 16]  # mHC 映射循环分组边界（左
 # MoE
 [moe]
 n_experts = 128  # 专家数
-n_shared = 1  # 共享专家数
+n_shared = 1  # 共享专家数（每个 token 过全部共享专家，输出直接累加，无门控）
 m_exp = 768  # 专家中间维（0.2B 目标）
 moe_topk = 8  # 每 token 激活的专家数
 moe_gate = "sqrtsoftplus"  # 门控函数名
