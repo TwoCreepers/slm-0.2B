@@ -42,7 +42,15 @@ default = true
 [dependency-groups]
 dev = [
     "pyright>=1.1.414",
+    "pytest>=9.2.0",
     "ruff>=0.17.2",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "slow: 端到端用例（跑真实配置，十几秒），可用 -m 'not slow' 跳过",
 ]
 
 [tool.ruff]
@@ -64,7 +72,7 @@ select = [
 "**/__init__.py" = ["F401"]
 
 [tool.pyright]
-include = ["src", "scripts"]
+include = ["src", "scripts", "tests"]
 exclude = ["**/__pycache__", "**/.venv"]
 pythonVersion = "3.13"
 typeCheckingMode = "standard"
