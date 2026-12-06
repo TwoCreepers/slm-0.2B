@@ -36,7 +36,6 @@ _FIELD_META: dict[str, tuple[str, str]] = {
     "m_exp": ("moe", "专家中间维（0.2B 目标）"),
     "moe_topk": ("moe", "每 token 激活的专家数"),
     "moe_gate": ("moe", "门控函数名"),
-    "moe_capacity_factor": ("moe", "容量因子：每专家槽位 = ceil(max_patch*topk/n_experts*factor)，超出丢弃"),
     "tie_embedding": ("head", "输出头与 embedding 共享权重"),
     "batch_size": ("train", "每步样本数"),
     "max_batch_tokens": ("train", "单个 micro-batch 的 token 预算；<=0 不限"),
@@ -130,7 +129,6 @@ class SLMConfig:
     m_exp: int = 768  # 0.2B 目标
     moe_topk: int = 8
     moe_gate: str = "sqrtsoftplus"
-    moe_capacity_factor: float = 1.5  # 容量路由：每专家保留 ceil(N*K/E*factor) 个对，超出丢弃
     # ---- 输出头 ----
     tie_embedding: bool = True
     # ---- 训练超参 ----
