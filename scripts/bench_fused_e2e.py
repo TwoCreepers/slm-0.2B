@@ -1,4 +1,4 @@
-"""集成后的端到端对比：融合注意力开/关的整模型耗时。"""
+"""端到端 A/B：融合注意力开/关，长时间平均（30 步 x 2 轮交替）。"""
 
 from __future__ import annotations
 
@@ -12,19 +12,18 @@ from slm.config import SLMConfig
 from slm.model import SLM
 from slm.train import build_optimizers
 
+STEPS = 30
 
-def bench(fn, warmup: int = 3, rep: int = 8) -> float:
-    for _ in range(warmup):
+
+def run_block(fn) -> float:
+    for _ in range(3):
         fn()
     torch.cuda.synchronize()
-    ts = []
-    for _ in range(rep):
-        t0 = time.perf_counter()
+    t0 = time.perf_counter()
+    for _ in range(STEPS):
         fn()
-        torch.cuda.synchronize()
-        ts.append((time.perf_counter() - t0) * 1e3)
-    ts.sort()
-    return ts[len(ts) // 2]
+    torch.cuda.synchronize()
+    return (time.perf_counter() - t0) / STEPS * 1e3
 
 
 def main() -> None:
@@ -34,22 +33,13 @@ def main() -> None:
     cfg.use_checkpoint = False
     cfg.compile = False
     dev = "cuda"
-    model = SLM(cfg).to(dev).eval()
+    model = SLM(cfg).to(dev)
     ids = torch.randint(0, 256, (1, 2048), device=dev)
+    opts = build_optimizers(model, cfg)
 
     def fwd():
         with torch.no_grad(), torch.autocast(dev, dtype=torch.bfloat16):
             return model(ids)
-
-    disp.can_fuse = lambda q: False
-    t_off = bench(fwd)
-    disp.can_fuse = _can_fuse
-    t_on = bench(fwd)
-    print(f"forward  tokens=2048:  原实现 {t_off:7.1f} ms   融合 {t_on:7.1f} ms   {t_off/t_on:.2f}x  (省 {t_off-t_on:.1f} ms)")
-
-    # 训练步（fwd+bwd+optim）
-    model.train()
-    opts = build_optimizers(model, cfg)
 
     def step():
         with torch.autocast(dev, dtype=torch.bfloat16):
@@ -64,11 +54,23 @@ def main() -> None:
         for o in opts:
             o.zero_grad(set_to_none=True)
 
-    disp.can_fuse = lambda q: False
-    t_off2 = bench(step, warmup=2, rep=6)
-    disp.can_fuse = _can_fuse
-    t_on2 = bench(step, warmup=2, rep=6)
-    print(f"train step tokens=2048: 原实现 {t_off2:7.1f} ms   融合 {t_on2:7.1f} ms   {t_off2/t_on2:.2f}x  (省 {t_off2-t_on2:.1f} ms)")
+    res = {"off": [], "on": []}
+    for _ in range(2):
+        disp.can_fuse = lambda q: False
+        res["off"].append(run_block(fwd))
+        disp.can_fuse = _can_fuse
+        res["on"].append(run_block(fwd))
+    f_off, f_on = min(res["off"]), min(res["on"])
+    print(f"forward   : 原实现 {f_off:7.1f} ms   融合 {f_on:7.1f} ms   {f_off/f_on:.2f}x  (省 {f_off-f_on:.1f} ms)")
+
+    res = {"off": [], "on": []}
+    for _ in range(2):
+        disp.can_fuse = lambda q: False
+        res["off"].append(run_block(step))
+        disp.can_fuse = _can_fuse
+        res["on"].append(run_block(step))
+    s_off, s_on = min(res["off"]), min(res["on"])
+    print(f"train step: 原实现 {s_off:7.1f} ms   融合 {s_on:7.1f} ms   {s_off/s_on:.2f}x  (省 {s_off-s_on:.1f} ms)")
 
 
 if __name__ == "__main__":

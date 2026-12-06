@@ -122,7 +122,7 @@ class MoE(nn.Module):
         max_n = int(counts.max()) if counts.numel() else 0
         return offsets, sorted_tok, sorted_w, max_n, counts, exp_ids
 
-    @torch.compiler.disable
+    @torch.compiler.disable  # _route 里有 int(counts.max()) 同步，编不过；实测放开也只省 3ms
     def forward(self, x: torch.Tensor) -> torch.Tensor:  # pyright: ignore[reportIncompatibleMethodOverride]
         B, L, d = x.shape
         flat = x.reshape(B * L, d)  # 计算 dtype 跟 autocast 走：bf16 训练走 tensor core

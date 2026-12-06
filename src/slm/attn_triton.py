@@ -240,7 +240,7 @@ class _SiluAttn(torch.autograd.Function):
             WINDOW=window, D1=128, D2=32, BLOCK_M=bm, BLOCK_N=bn,
             num_stages=2, num_warps=4,
         )
-        bbm, bbn = (16, 32) if q.dtype == torch.float32 else (64, 64)
+        bbm, bbn = (16, 32) if q.dtype == torch.float32 else (32, 32)
         _BWD_DKV[(triton.cdiv(L, bbn), bh)](
             q, k, v, do, dk, dv, L, H,
             q.stride(0), q.stride(1), q.stride(2),
@@ -249,13 +249,18 @@ class _SiluAttn(torch.autograd.Function):
             do.stride(0), do.stride(1), do.stride(2),
             dk.stride(0), dk.stride(1), dk.stride(2),
             WINDOW=window, D1=128, D2=32, BLOCK_M=bbm, BLOCK_N=bbn,
-            num_stages=2, num_warps=4,
+            num_stages=2, num_warps=8,
         )
         return dq, dk, dv, None
 
 
 def silu_attn_fused(q, k, v, window: int | None = None):
     """融合前向 + 反向。window=None 表示稠密因果。"""
+    return cast(Any, _fused_entry)(q, k, v, window)
+
+
+@torch._dynamo.disable  # 反向里用 stride()，dynamo 符号形状下会炸；整个入口当 opaque op
+def _fused_entry(q, k, v, window: int | None):
     if q.shape[-1] != 160:
         raise ValueError(f"融合 kernel 只支持 head_dim=160，实际 {q.shape[-1]}")
     w = q.shape[2] if window is None else window
