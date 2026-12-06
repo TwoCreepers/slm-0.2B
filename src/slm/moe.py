@@ -124,10 +124,10 @@ class MoE(nn.Module):
 
     def _route(
         self, flat: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor, torch.Tensor]:
-        """路由：返回 (offsets, sorted_tok, sorted_w, expert_sorted, max_n, counts, exp_ids)。
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """路由：返回 (offsets, sorted_tok, sorted_w, expert_sorted, counts, exp_ids)。
 
-        分数用 fp32 算。所有下标都在 GPU 上生成，只有 max_n 需要回 CPU（见 forward 的说明）。
+        分数用 fp32 算，所有下标都在 GPU 上生成，不回 CPU（max_n 由需要 padding 的 bmm 路径自己算）。
         """
         scores = sqrtsoftplus(self.gate(flat.float()) + self.e_bias)
         topk_scores, topk_idx = torch.topk(scores, self.topk, dim=-1)
@@ -139,17 +139,20 @@ class MoE(nn.Module):
         sorted_tok = order // K  # 位置 p 对应 token p//K，省一次 arange+repeat_interleave
         sorted_w = w[order]
         expert_sorted = exp_ids[order]
-        counts = torch.bincount(exp_ids, minlength=self.n_experts)
+        # 不用 torch.bincount：它内部会做 CPU<->CUDA 拷贝（CUDA graph 捕获会直接失败，
+        # 平时也等于每步偷偷同步一次）。scatter_add_ 是纯 GPU 的，整数计数与顺序无关。
+        counts = torch.zeros(self.n_experts, device=exp_ids.device, dtype=torch.int64)
+        counts.scatter_add_(0, exp_ids, torch.ones_like(exp_ids))
         offsets = counts.cumsum(0) - counts  # 前缀和起点，省掉 cat+zeros
-        max_n = int(counts.max()) if counts.numel() else 0
-        return offsets, sorted_tok, sorted_w, expert_sorted, max_n, counts, exp_ids
+        return offsets, sorted_tok, sorted_w, expert_sorted, counts, exp_ids
 
     @torch.compiler.disable  # _route 里有 int(counts.max()) 同步，编不过；实测放开也只省 3ms
     def forward(self, x: torch.Tensor) -> torch.Tensor:  # pyright: ignore[reportIncompatibleMethodOverride]
         B, L, d = x.shape
         flat = x.reshape(B * L, d)  # 计算 dtype 跟 autocast 走：bf16 训练走 tensor core
-        offsets, sorted_tok, sorted_w, expert_sorted, max_n, counts, exp_ids = self._route(flat)
+        offsets, sorted_tok, sorted_w, expert_sorted, counts, exp_ids = self._route(flat)
         weights = self._prepared if self._prepared is not None else self.expanded_weights(flat.dtype)
+        max_n = int(counts.max()) if counts.numel() else 0
         if max_n == 0:
             out = torch.zeros(flat.shape[0], d, device=flat.device, dtype=torch.float32)
         else:
