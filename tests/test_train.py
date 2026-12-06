@@ -54,14 +54,14 @@ def test_mhc_params_are_not_decayed(make_cfg) -> None:
 
 
 def test_attention_scales_and_norm_gains_are_not_decayed(make_cfg) -> None:
-    """a_h / s_h / norm gain 也是尺度参数：被 wd 拉向 0 会直接改掉每层的有效增益。"""
+    """s_h / norm gain 也是尺度参数：被 wd 拉向 0 会直接改掉每层的有效增益。"""
     cfg = make_cfg()
     model = SLM(cfg)
     muon, adamw = build_optimizers(model, cfg)
     wd = _weight_decay_by_param(muon, adamw)
     checked = 0
     for name, p in model.named_parameters():
-        if name.endswith(("qk.a_h", "qk.s_h", "norm.weight")):
+        if name.endswith(("qk.s_h", "norm.weight")):
             assert wd[id(p)] == 0.0, f"{name} 不该衰减"
             checked += 1
     assert checked >= 10  # front/back swa、downs/ups、主层、moe_norm、final_norm 都覆盖到

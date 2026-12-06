@@ -1,8 +1,10 @@
 """统一注意力：softmax-free（silu 门控）+ GQA + 滑窗/下采样/上采样/主层四种变体。
 
-通用公式：out = (silu(q·kᵀ)·a_h / N_t)·v
+通用公式：out = (silu(q·kᵀ) / N_t)·v
   - ① 输入 x 先 RMSNorm（带 gain）；② 投影 qkv；③ q/k 再 RMSNorm（无 gain），q 按头乘 s_h。
-  - a_h：按头可学习标量；N_t：掩码后有效 key 数（均值化）。
+  - s_h：按头可学习缩放（初值 head_dim^-0.5），是唯一的分数尺度；N_t：掩码后有效 key 数（均值化）。
+  原先还有一个乘在 silu 之后的按头标量 a_h，但在小分数区它与 s_h 只以乘积起作用（线性冗余），
+  两路尺度会被 weight decay 来回兑换、互相削，故删除（等价于 a_h ≡ 1）。
 四种变体只改 q/k 生成方式与 mask：滑窗（因果 window）/下采样（4→1）/上采样（1→4）/主层（稠密因果，分组解耦投影）。
 """
 
@@ -15,24 +17,23 @@ import torch.nn.functional as F
 from .norm import RMSNorm, rms_norm_no_gain
 
 
-def silu_attn(q, k, v, a_h, mask):
-    """核心：q:(B,H,Lq,D), k/v:(B,H,Lk,D), a_h:(H,), mask:(Lq,Lk) bool。"""
+def silu_attn(q, k, v, mask):
+    """核心：q:(B,H,Lq,D), k/v:(B,H,Lk,D), mask:(Lq,Lk) bool。"""
     scores = torch.einsum("bhqd,bhkd->bhqk", q, k)
-    scores = F.silu(scores) * a_h.view(1, -1, 1, 1)
+    scores = F.silu(scores)
     scores = scores.masked_fill(~mask, 0.0)
     n_t = mask.sum(-1, dtype=scores.dtype).clamp(min=1.0)  # (Lq,)
     return torch.einsum("bhqk,bhkd->bhqd", scores / n_t.view(1, 1, -1, 1), v)
 
 
-def silu_attn_window(q, k, v, a_h, window: int, chunk: int = 1024):
+def silu_attn_window(q, k, v, window: int, chunk: int = 1024):
     """因果滑窗版 silu 注意力：按 query 分块，只算窗口内的 key。
 
-    与 silu_attn(q, k, v, a_h, causal_mask(L, L, window)) 数值等价，
+    与 silu_attn(q, k, v, causal_mask(L, L, window)) 数值等价，
     但显存从 O(B·H·L²) 降到 O(B·H·chunk·(chunk+window))，长序列下不会构造 LxL 稠密矩阵。
     """
     B, H, Lq, _ = q.shape
     out = torch.empty_like(q)
-    a = a_h.view(1, -1, 1, 1)
     for start in range(0, Lq, chunk):
         end = min(start + chunk, Lq)
         k_start = max(0, start - window + 1)  # 因果：query i 只看 [i-window+1, i]
@@ -43,7 +44,7 @@ def silu_attn_window(q, k, v, a_h, window: int, chunk: int = 1024):
         j_idx = torch.arange(k_start, end, device=q.device)[None, :]
         m = (j_idx <= i_idx) & (i_idx - j_idx < window)
         scores = torch.einsum("bhqd,bhkd->bhqk", qc, kc)
-        scores = F.silu(scores) * a
+        scores = F.silu(scores)
         scores = scores.masked_fill(~m, 0.0)
         n_t = m.sum(-1, dtype=scores.dtype).clamp(min=1.0)
         out[:, :, start:end] = torch.einsum("bhqk,bhkd->bhqd", scores / n_t.view(1, 1, -1, 1), vc)
@@ -73,11 +74,10 @@ def group_mask_expand(Lq, Lk, factor, device="cpu"):
 
 
 class QKVNormParams(nn.Module):
-    """a_h（按头标量）与 s_h（q 按头缩放）。"""
+    """q/k 归一化（无 gain）与 s_h（按头 q 缩放）。"""
 
     def __init__(self, n_heads: int, head_dim: int):
         super().__init__()
-        self.a_h = nn.Parameter(torch.ones(n_heads))
         self.s_h = nn.Parameter(torch.full((n_heads,), head_dim**-0.5))
 
     def norm_q(self, q):
@@ -120,7 +120,7 @@ class MainAttention(nn.Module):
         k = k.repeat_interleave(self.n_rep, dim=1)
         v = v.repeat_interleave(self.n_rep, dim=1)
         mask = causal_mask(L, L, device=x.device)
-        out = silu_attn(q, k, v, self.qk.a_h, mask)
+        out = silu_attn(q, k, v, mask)
         out = out.transpose(1, 2).reshape(B, L, -1)
         return self.wo[group_idx](out)
 
@@ -158,9 +158,9 @@ class SlidingWindowAttention(nn.Module):
         k = k.repeat_interleave(self.n_rep, dim=1)
         v = v.repeat_interleave(self.n_rep, dim=1)
         if self.window is None:
-            out = silu_attn(q, k, v, self.qk.a_h, causal_mask(L, L, device=x.device))
+            out = silu_attn(q, k, v, causal_mask(L, L, device=x.device))
         else:
-            out = silu_attn_window(q, k, v, self.qk.a_h, self.window)
+            out = silu_attn_window(q, k, v, self.window)
         out = out.transpose(1, 2).reshape(B, L, -1)
         return self.wo(out)
 
@@ -199,7 +199,7 @@ class DownsampleAttention(nn.Module):
         k = k.repeat_interleave(self.n_rep, dim=1)
         v = v.repeat_interleave(self.n_rep, dim=1)
         mask = group_mask(G, L, f, device=x.device)
-        out = silu_attn(q, k, v, self.qk.a_h, mask)
+        out = silu_attn(q, k, v, mask)
         out = out.transpose(1, 2).reshape(B, G, d)
         return self.wo(out)
 
@@ -237,6 +237,6 @@ class UpsampleAttention(nn.Module):
         k = k.repeat_interleave(self.n_rep, dim=1)
         v = v.repeat_interleave(self.n_rep, dim=1)
         mask = group_mask_expand(G * f, G, f, device=x.device)
-        out = silu_attn(q, k, v, self.qk.a_h, mask)
+        out = silu_attn(q, k, v, mask)
         out = out.transpose(1, 2).reshape(B, G * f, d)
         return self.wo(out)

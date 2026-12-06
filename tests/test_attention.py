@@ -21,23 +21,21 @@ SHAPES = [
 def test_chunked_window_matches_dense(shape: tuple[int, int, int, int, int], chunk: int) -> None:
     B, H, L, D, window = shape
     q, k, v = (torch.randn(B, H, L, D) for _ in range(3))
-    a = torch.randn(H)
-    ref = silu_attn(q, k, v, a, causal_mask(L, L, window))
-    got = silu_attn_window(q, k, v, a, window, chunk=chunk)
+    ref = silu_attn(q, k, v, causal_mask(L, L, window))
+    got = silu_attn_window(q, k, v, window, chunk=chunk)
     assert torch.allclose(ref, got, atol=1e-5)
 
 
 def test_chunked_window_backward_matches_dense() -> None:
     L, H, D, window = 512, 4, 16, 8
     q, k, v = (torch.randn(1, H, L, D) for _ in range(3))
-    a = torch.randn(H)
-    ref_inputs = [t.detach().clone().requires_grad_() for t in (q, k, v)] + [a.detach().clone().requires_grad_()]
-    got_inputs = [t.detach().clone().requires_grad_() for t in (q, k, v)] + [a.detach().clone().requires_grad_()]
-    ref_q, ref_k, ref_v, ref_a = ref_inputs
-    got_q, got_k, got_v, got_a = got_inputs
-    silu_attn(ref_q, ref_k, ref_v, ref_a, causal_mask(L, L, window)).sum().backward()
-    silu_attn_window(got_q, got_k, got_v, got_a, window).sum().backward()
-    for name, ref_t, got_t in zip(("q", "k", "v", "a"), ref_inputs, got_inputs, strict=True):
+    ref_inputs = [t.detach().clone().requires_grad_() for t in (q, k, v)]
+    got_inputs = [t.detach().clone().requires_grad_() for t in (q, k, v)]
+    ref_q, ref_k, ref_v = ref_inputs
+    got_q, got_k, got_v = got_inputs
+    silu_attn(ref_q, ref_k, ref_v, causal_mask(L, L, window)).sum().backward()
+    silu_attn_window(got_q, got_k, got_v, window).sum().backward()
+    for name, ref_t, got_t in zip(("q", "k", "v"), ref_inputs, got_inputs, strict=True):
         assert ref_t.grad is not None, name
         assert got_t.grad is not None, name
         assert torch.allclose(ref_t.grad, got_t.grad, atol=1e-5), name

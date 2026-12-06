@@ -101,7 +101,7 @@ bytes [L, L<=8192]
 
 ### 6.1 两级 4x 上采样 attention
 - ✅ 与下采样对称：`Linear(640->4·640)` 生成 4 个 query。
-- ✅ **K/V 来自当前 patch token（单 K）**：因 softmax-free 门控（§7），`out_i = silu(q_i·K)·a_h/N_t·V` 中 `silu(q_i·K)` 各 q 不同，**单 K 不退化**。
+- ✅ **K/V 来自当前 patch token（单 K）**：因 softmax-free 门控（§7），`out_i = silu(q_i·K)/N_t·V` 中 `silu(q_i·K)` 各 q 不同，**单 K 不退化**。
   💡 提醒：4 个输出共线（都 ∝ V，仅标量不同），靠后续滑窗/二次上采样解耦；若实验发现信息不足，再回退到「当前 patch + 前邻 patch 跨 patch 上下文」方案。
 - ✅ 上采样不加 RoPE（与下采样对称）。
 
@@ -117,13 +117,13 @@ x_norm = RMSNorm_no_gain(x)          # ① 输入先 RMSNorm（无 γ）
 q,k,v  = Wq·x_norm, Wk·x_norm, Wv·x_norm
 q = RMSNorm_no_gain(q) · s_h        # ② q 再 RMSNorm，按头缩放 s_h
 k = RMSNorm_no_gain(k)
-scores = silu(q·kᵀ) · a_h / N_t     # a_h 按头可学习标量；N_t 实际参与 key 数
+scores = silu(q·kᵀ) / N_t           # 分数尺度由 q 侧按头 s_h 承担；N_t 实际参与 key 数
 out = scores · v
 ```
 - ✅ 4 头，**q:k=2:1 GQA**（4 q 头 / 2 kv 头）。
 - ✅ 主层注意力**全稠密**（算满 q·k，softmax 换 silu 门控）。
 - ✅ 滑窗/下采样/上采样复用同一公式（仅掩码与 q 生成方式不同）。
-- ✅ `a_h`：**按头分的可学习标量**；`N_t`：**实际参与 v 加权求和的 k 的个数**（掩码后有效 key 计数，做均值化，**非 Σ silu**）。
+- ✅ 分数尺度**只保留 q 侧的按头 `s_h`**（初值 `head_dim^-0.5`）；原先乘在 silu 之后的按头标量 `a_h` 已删除——小分数区它与 `s_h` 只以乘积起作用（线性冗余），两路尺度会被 weight decay 来回兑换。`N_t`：**实际参与 v 加权求和的 k 的个数**（掩码后有效 key 计数，做均值化，**非 Σ silu**）。
 - ✅ **注意力投影按循环分组解耦**：主层 `Wq/Wk/Wv/Wo` 按 `attn_loop_group_boundaries` 分组，默认 16 步分 **4 组**（边界 [0,2)/[2,5)/[5,10)/[10,16)，即步 0-1、2-4、5-9、10-15），**组内共享一套投影、组间独立**。
   - 参数：4 套 × 4 矩阵 × 640² ≈ 6.6M（原 1.6M），对 0.2B 影响可忽略。
   - MoE 专家权重**循环共享**（参数大头不按循环解耦，否则 16 倍爆炸）。
@@ -144,7 +144,8 @@ out = scores · v
 ## 9. 优化器（Muon）
 
 - ✅ 大部分参数 Muon 更新（DS 方案）。
-- ✅ 规则：**2D 矩阵**（Wq/Wk/Wv/Wo、专家 gate/up/down、下采样 Wq、上采样 Wq、mHC 各映射矩阵）走 Muon；**非矩阵**（Embed、RMSNorm、各 bias、分类头、共享专家 bias、a_h/s_h、step embedding、退出分类器）走 **AdamW**。
+- ✅ 规则：**2D 矩阵**（Wq/Wk/Wv/Wo、专家 gate/up/down、下采样 Wq、上采样 Wq、mHC 各映射矩阵）走 Muon；**非矩阵**（Embed、RMSNorm、各 bias、分类头、共享专家 bias、s_h、step embedding、退出分类器）走 **AdamW**。
+- ✅ **尺度/路由/偏置参数不做 weight decay**（`weight_decay=0` 独立 param group）：mHC 的 pre/post/res、`s_h`、RMSNorm gain、`step_emb`/`exit_emb`/`byte_gate` 及所有 1-D 参数。
 - ✅ `torch>=2.14` 内置 `torch.optim.Muon`。
 - 💡 与 AMP bf16 配合：参数与 Muon 动量保持 fp32（master weight），autocast 只在前向降 bf16，无需 grad scaler。
 - ❓ Muon `adjust_lr_fn` / MoE 专家是否单独 lr，待定（次要）。
@@ -253,4 +254,4 @@ class SLMConfig:
 
 ---
 
-核心需求已收敛：规模 0.2B / 8K byte、128 专家 + sqrtsoftplus、mHC(n=2 可配, 循环分组解耦)、softmax-free 注意力（a_h 按头、N_t 均值化、投影 4 组解耦）、PonderNet 早退、TensorBoard + warmup/cosine + bf16 AMP + 断点续炼 + 滚动检查点。下一步即可定稿 config 并搭 `src/slm/` 骨架。
+核心需求已收敛：规模 0.2B / 8K byte、128 专家 + sqrtsoftplus、mHC(n=2 可配, 循环分组解耦)、softmax-free 注意力（s_h 按头、N_t 均值化、投影 4 组解耦）、PonderNet 早退、TensorBoard + warmup/cosine + bf16 AMP + 断点续炼 + 滚动检查点。下一步即可定稿 config 并搭 `src/slm/` 骨架。
