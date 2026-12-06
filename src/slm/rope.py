@@ -28,8 +28,9 @@ class RoPE(nn.Module):
         L = x.shape[2]
         if positions is None:
             positions = torch.arange(L, device=x.device)
-        cos = self.cos[positions].view(1, 1, -1, self.rope_dim // 2)
-        sin = self.sin[positions].view(1, 1, -1, self.rope_dim // 2)
+        # cos/sin 是 fp32 buffer；跟着 x 走，否则会把 bf16 的 q/k 抬成 fp32
+        cos = self.cos[positions].to(x.dtype).view(1, 1, -1, self.rope_dim // 2)
+        sin = self.sin[positions].to(x.dtype).view(1, 1, -1, self.rope_dim // 2)
         x_rope = x[..., : self.rope_dim]
         x_pass = x[..., self.rope_dim :]
         x1, x2 = x_rope.chunk(2, dim=-1)

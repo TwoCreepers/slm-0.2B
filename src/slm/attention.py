@@ -14,6 +14,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .attn_dispatch import attn_dense, attn_window
 from .norm import RMSNorm, rms_norm_no_gain
 
 
@@ -81,11 +82,12 @@ class QKVNormParams(nn.Module):
         self.s_h = nn.Parameter(torch.full((n_heads,), head_dim**-0.5))
 
     def norm_q(self, q):
-        return rms_norm_no_gain(q) * self.s_h.view(1, -1, 1, 1)
+        # F.rms_norm 在 autocast 下输出 fp32；回落到输入 dtype，避免和 v 的 bf16 混算
+        return (rms_norm_no_gain(q) * self.s_h.view(1, -1, 1, 1)).to(q.dtype)
 
     @staticmethod
     def norm_k(k):
-        return rms_norm_no_gain(k)
+        return rms_norm_no_gain(k).to(k.dtype)
 
 
 class MainAttention(nn.Module):
@@ -119,8 +121,7 @@ class MainAttention(nn.Module):
             k = rope(k, positions)
         k = k.repeat_interleave(self.n_rep, dim=1)
         v = v.repeat_interleave(self.n_rep, dim=1)
-        mask = causal_mask(L, L, device=x.device)
-        out = silu_attn(q, k, v, mask)
+        out = attn_dense(q, k, v)
         out = out.transpose(1, 2).reshape(B, L, -1)
         return self.wo[group_idx](out)
 
@@ -158,9 +159,9 @@ class SlidingWindowAttention(nn.Module):
         k = k.repeat_interleave(self.n_rep, dim=1)
         v = v.repeat_interleave(self.n_rep, dim=1)
         if self.window is None:
-            out = silu_attn(q, k, v, causal_mask(L, L, device=x.device))
+            out = attn_dense(q, k, v)
         else:
-            out = silu_attn_window(q, k, v, self.window)
+            out = attn_window(q, k, v, self.window)
         out = out.transpose(1, 2).reshape(B, L, -1)
         return self.wo(out)
 
