@@ -86,11 +86,27 @@ def sample_depth(cfg, schedule: bool, sampler, low: int) -> int:
     return random.choices(depths, weights=weights, k=1)[0]
 
 
+# 不做 weight decay 的参数：路由 / 尺度 / 加性偏置类。
+#   - loop.mhc.*：把 H_pre/H_post/H_res 压向 0 等于压向均匀，各流多样性直接被抹掉
+#     （小模型 300 步实测 flow_diff 从 0.50 掉到 0.064，全是 wd 在拉）；
+#   - step_emb / exit_emb：加性偏置，衰减等于把深度/退出信号抹平；
+#   - byte_gate：门控 logit，衰减等于把它固定推向 sigmoid(0)=0.5；
+#   - 1-D 参数（norm gain、bias）：常规做法不衰减。
+_NO_DECAY_PREFIXES = ("loop.mhc.", "loop.step_emb", "loop.exit_emb", "loop.exit_head", "byte_gate")
+
+
+def _no_decay(name: str, p: torch.nn.Parameter) -> bool:
+    return p.dim() < 2 or name.startswith(_NO_DECAY_PREFIXES)
+
+
 def build_optimizers(model, cfg):
     muon_p, adamw_p = [], []
+    no_decay: set[int] = set()
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
+        if _no_decay(name, p):
+            no_decay.add(id(p))
         # MoE 专家权重按专家拼接成 (E*d, m) 大矩阵：Muon 的整体正交化既不符合
         # 逐专家语义，NS 迭代也吃算力，故交给 AdamW。
         is_moe_expert = name.startswith("loop.moe.w_")
@@ -98,8 +114,20 @@ def build_optimizers(model, cfg):
             muon_p.append(p)
         else:
             adamw_p.append(p)
-    muon = torch.optim.Muon(muon_p, lr=cfg.lr, weight_decay=cfg.weight_decay)
-    adamw = torch.optim.AdamW(adamw_p, lr=cfg.lr, weight_decay=cfg.weight_decay, betas=(0.9, 0.95), fused=True)
+
+    def groups_of(params: list[torch.nn.Parameter]) -> list[dict]:
+        """按是否衰减拆成 param group；空组不传，避免优化器报错。"""
+        decay = [p for p in params if id(p) not in no_decay]
+        keep = [p for p in params if id(p) in no_decay]
+        groups: list[dict] = []
+        if decay:
+            groups.append({"params": decay, "weight_decay": cfg.weight_decay})
+        if keep:
+            groups.append({"params": keep, "weight_decay": 0.0})
+        return groups
+
+    muon = torch.optim.Muon(groups_of(muon_p), lr=cfg.lr)
+    adamw = torch.optim.AdamW(groups_of(adamw_p), lr=cfg.lr, betas=(0.9, 0.95), fused=True)
     return muon, adamw
 
 
